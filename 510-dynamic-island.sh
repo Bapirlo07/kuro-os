@@ -28,7 +28,8 @@ apply() {
     echo "No Timeshift snapshot \"Before round 5\" yet — run first:  bash $HERE/500-round5-greeter.sh snapshot"
     exit 1
   fi
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-dynamic-island
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-dynamic-island
   mkdir -p "$BK"
   [ -d "$EXT/$UUID" ] && cp -a "$EXT/$UUID" "$BK/$UUID"
   dconf dump /org/gnome/shell/extensions/bapirlo-island/ > "$BK/bapirlo-island.dconf"

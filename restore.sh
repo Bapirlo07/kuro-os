@@ -22,7 +22,7 @@ if [ "$MODE" = user ]; then
   for d in .config/gtk-3.0 .config/gtk-4.0 .config/fastfetch .themes .icons \
            .local/share/icons .local/share/themes .local/share/gnome-shell/extensions \
            .config/burn-my-windows .local/share/backgrounds/bapirlo; do
-    rm -rf "$U_HOME/$d"
+    rm -rf "${U_HOME:?}/$d"
     [ -e "$B/user/$d" ] && cp -a "$B/user/$d" "$U_HOME/$d"
   done
   rm -f "$U_HOME/.local/bin/gnome-theme-switcher" \

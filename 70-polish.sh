@@ -24,7 +24,8 @@ arc() { gsettings set org.gnome.shell.extensions.arcmenu "$1" "$2"; }
 BACKUP_PATHS=".themes/Bapirlo-Kuro .config/fastfetch .config/alacritty .config/burn-my-windows .local/share/org.gnome.Ptyxis"
 
 step_backup() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-polish-v3
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-polish-v3
   mkdir -p "$BK"
   dconf dump / > "$BK/dconf-full.ini"
   gnome-extensions list --enabled > "$BK/enabled-extensions.txt"

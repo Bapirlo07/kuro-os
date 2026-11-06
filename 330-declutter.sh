@@ -32,7 +32,8 @@ TOOLS=(org.gnome.Extensions com.mattjakeman.ExtensionManager org.gnome.tweaks
 HOME_HIDE=(Public Templates Modelfile theme-backups)
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-declutter
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-declutter
   mkdir -p "$BK"
   dconf dump /org/gnome/desktop/app-folders/ > "$BK/app-folders.ini"
   gsettings get org.gnome.shell app-picker-layout > "$BK/app-picker-layout.txt"

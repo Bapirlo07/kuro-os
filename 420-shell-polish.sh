@@ -25,7 +25,8 @@ reload_theme() {
 }
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-shell-polish
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-shell-polish
   mkdir -p "$BK"
   cp -a "$THEME" "$BK/theme"
   cp -a "$R2" "$BK/round2-gnome-shell.css"

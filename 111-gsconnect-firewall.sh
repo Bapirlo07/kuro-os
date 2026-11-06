@@ -12,7 +12,8 @@ NETS=(192.168.0.0/16 10.0.0.0/8 172.20.10.0/28)
 COMMENT=bapirlo-kdeconnect
 
 apply() {
-  local BK=$H/theme-backups/$(date +%Y%m%d-%H%M%S)-gsconnect-fw
+  local BK
+  BK=$H/theme-backups/$(date +%Y%m%d-%H%M%S)-gsconnect-fw
   mkdir -p "$BK"
   ufw status numbered > "$BK/ufw-status-before.txt"
   cp -a /etc/ufw/user.rules /etc/ufw/user6.rules "$BK/"

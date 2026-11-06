@@ -30,7 +30,7 @@ CC=bapirlo-control-centre@bapirlo-os
 BAR=bapirlo-bar@bapirlo-os
 KB=/org/gnome/settings-daemon/plugins/media-keys
 DCONF_PATHS=(/org/gnome/shell/extensions/bapirlo-desk/ /org/gnome/shell/extensions/bapirlo-control-centre/
-             /org/gnome/shell/extensions/gsconnect/ $KB/)
+             /org/gnome/shell/extensions/gsconnect/ "$KB/")
 NEW_APPS=(os.bapirlo.Launchpad.desktop os.bapirlo.iCloud.desktop os.bapirlo.Vault.desktop
           os.bapirlo.AirPlay.desktop localsend.desktop uxplay.desktop rustdesk.desktop)
 NEW_UNITS=(bapirlo-tidy.service bapirlo-tidy.timer bapirlo-tidy-watch.path bapirlo-tidy-watch.service bapirlo-icloud.service bapirlo-icloud.timer bapirlo-vault-guard.service)
@@ -40,7 +40,8 @@ apply() {
   if [ -z "${BAPIRLO_INSTALLER:-}" ] && ! grep -qs '"Before round 7"' /timeshift/snapshots/*/info.json; then
     echo "No Timeshift snapshot \"Before round 7\" yet — run first:  bash $HERE/800-round7-install.sh"; exit 1
   fi
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round7
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round7
   mkdir -p "$BK"/{ext,apps,units,autostart}
   for e in $DESK $CC $BAR; do [ -d "$EXT/$e" ] && cp -a "$EXT/$e" "$BK/ext/"; done
   backup_dconf "$BK" "${DCONF_PATHS[@]}"

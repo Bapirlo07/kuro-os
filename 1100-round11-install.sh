@@ -35,7 +35,8 @@ apply() {
   sudo timeshift --list --scripted | grep "Before round 11"
 
   if ! [ -s "$LATEST" ]; then
-    local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round11-install
+    local BK
+    BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round11-install
     mkdir -p "$BK"
     [ -d "$DEST" ] && cp -a "$DEST" "$BK/hanabi" || touch "$BK/no-hanabi-before"
     gsettings get org.gnome.shell enabled-extensions > "$BK/enabled-extensions.txt"

@@ -50,7 +50,8 @@ EOF
 }
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-dock-behaviour
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-dock-behaviour
   mkdir -p "$BK"
   dconf dump / > "$BK/dconf-full.ini"
   gnome-extensions list --enabled > "$BK/enabled-extensions.txt"

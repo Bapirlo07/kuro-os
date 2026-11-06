@@ -37,7 +37,8 @@ apply() {
   if ! grep -qs '"Before round 9"' /timeshift/snapshots/*/info.json; then
     echo "No Timeshift snapshot \"Before round 9\" yet — run first:  bash $HERE/970-round9-install.sh"; exit 1
   fi
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round9
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round9
   mkdir -p "$BK/files"
   cp -a "$EXT_DIR/$BAR" "$BK/bar"
   gsettings get org.gnome.shell enabled-extensions > "$BK/enabled-extensions.txt"

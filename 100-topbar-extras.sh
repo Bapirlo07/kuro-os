@@ -13,7 +13,8 @@ KEYS=("org.gnome.shell.keybindings toggle-message-tray")
 LATEST=~/theme-backups/LATEST-TOPBAR-EXTRAS
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-topbar-extras
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-topbar-extras
   mkdir -p "$BK"
   backup_dconf "$BK" "${PATHS[@]}"
   backup_keys "$BK" "${KEYS[@]}"

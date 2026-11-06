@@ -37,7 +37,8 @@ PY
 
 apply() {
   command -v gpu-screen-recorder >/dev/null || { echo "gpu-screen-recorder missing — run 200-round2-install.sh first"; exit 1; }
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-gaming
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-gaming
   mkdir -p "$BK"
   [ -f "$MANGO" ] && cp -a "$MANGO" "$BK/MangoHud.conf"
   backup_keys "$BK" "${KEYS[@]}"

@@ -18,7 +18,8 @@ POLICY=/etc/opt/chrome/policies/recommended/bapirlo.json
 LATEST=~/theme-backups/LATEST-INSTALL-STEP
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-install-step
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-install-step
   mkdir -p "$BK"
   pacman -Q > "$BK/packages-before.txt"
   [ -f "$POLICY" ] && cp -a "$POLICY" "$BK/"

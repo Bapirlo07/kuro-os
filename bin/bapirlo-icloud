@@ -21,7 +21,11 @@ need() { command -v icloudpd >/dev/null || { echo "icloudpd isn't installed — 
 setup() {
   need
   local who=""
-  [ -f "$CONF" ] && . "$CONF" && who=${APPLE_ID:-}
+  if [ -f "$CONF" ]; then
+    # shellcheck disable=SC1090 # user-controlled settings file
+    . "$CONF"
+    who=${APPLE_ID:-}
+  fi
   read -rp "Apple ID (email)${who:+ [$who]}: " a; APPLE_ID=${a:-$who}
   [ -n "$APPLE_ID" ] || exit 1
   mkdir -p "${CONF%/*}" "$DEST" "$COOKIES"; chmod 700 "$COOKIES"
@@ -41,6 +45,7 @@ setup() {
 sync() {
   need
   [ -f "$CONF" ] || { echo "Not set up — run: bapirlo-icloud setup"; exit 1; }
+  # shellcheck disable=SC1090 # user-controlled settings file
   . "$CONF"
   mkdir -p "$DEST"
   local log; log=$(mktemp)
@@ -64,7 +69,13 @@ sync() {
 case "${1:-}" in
   setup) setup ;;
   sync) sync ;;
-  status) [ -f "$CONF" ] && . "$CONF" && echo "account: $APPLE_ID"; systemctl --user list-timers "$TIMER" --no-pager | head -2;
+  status)
+    if [ -f "$CONF" ]; then
+      # shellcheck disable=SC1090 # user-controlled settings file
+      . "$CONF"
+      echo "account: $APPLE_ID"
+    fi
+    systemctl --user list-timers "$TIMER" --no-pager | head -2;
           echo "photos: $(find "$DEST" -type f 2>/dev/null | wc -l) in $DEST" ;;
   off) systemctl --user disable --now "$TIMER" 2>/dev/null || true; echo "automatic download off (photos and sign-in kept)" ;;
   *) sed -n 2,13p "$0"; exit 1 ;;

@@ -20,7 +20,8 @@ MK=org.gnome.settings-daemon.plugins.media-keys
 LATEST=~/theme-backups/LATEST-SOUND-LOCK
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-sound-lock
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-sound-lock
   mkdir -p "$BK"
   backup_dconf "$BK" /org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/bapirlo-lock/
   backup_keys "$BK" "org.gnome.desktop.sound theme-name" "org.gnome.desktop.sound event-sounds" \

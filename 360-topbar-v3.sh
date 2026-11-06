@@ -30,7 +30,8 @@ reload_theme() {
 
 backup() {
   if [ -e "$LATEST" ]; then echo "backup kept: $(readlink -f "$LATEST")"; return; fi
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-topbar-v3-pre
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-topbar-v3-pre
   mkdir -p "$BK/dconf" "$BK/extensions"
   cp -a "$THEME" "$BK/theme-Bapirlo-Kuro"
   cp -a "$R2" "$BK/round2-src-gnome-shell.css"

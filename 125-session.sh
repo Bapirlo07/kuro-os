@@ -20,7 +20,8 @@ CONF=~/.config/bapirlo/session.json
 LATEST=~/theme-backups/LATEST-SESSION
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-session
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-session
   mkdir -p "$BK"
   backup_dconf "$BK" /org/gnome/shell/extensions/SmartAutoMoveNG/
   touch "$BK/preexisting.txt"

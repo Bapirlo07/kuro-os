@@ -36,7 +36,8 @@ apply() {
   if [ -s "$LATEST" ] && [ -f "$(cat "$LATEST")/packages-before.txt" ]; then
     echo "re-run: keeping the first backup -> $(cat "$LATEST")"
   else
-    local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round10-install
+    local BK
+    BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round10-install
     mkdir -p "$BK"
     pacman -Q > "$BK/packages-before.txt"
     cp -a "$HOOK" "$BK/" 2>/dev/null || touch "$BK/no-hook-before"

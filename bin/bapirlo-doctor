@@ -5,6 +5,7 @@
   bapirlo-doctor --notify     quiet; a notification only when something needs you
                               (run after every system update and 1 min after each login)
   bapirlo-doctor --json       machine-readable report
+  bapirlo-doctor --test-lock  lock this session and verify GNOME reports it locked (unlock it after)
   bapirlo-doctor --disk       quiet free-space check only; one notification a day while / is below
                               15 GB (bapirlo-diskwatch.timer runs it every 30 min)
 
@@ -17,7 +18,8 @@ Checks
     media errors, write life, spare blocks) — read through UDisks, no root
   · Spicetify still applied to Spotify, free disk space, the Windows drive's safety flags
     (only if it is mounted), JS errors from Kuro extensions in this login's shell log
-Never changes anything. Exit code 0 = all good, 1 = something needs a look.
+Normally read-only. --test-lock deliberately locks this session; unlock it after the check.
+Exit code 0 = all good, 1 = something needs a look.
 """
 import json
 import os
@@ -28,7 +30,7 @@ import sys
 import time
 
 HOME = os.path.expanduser("~")
-OS_DIR = os.path.join(HOME, "bapirlo-os")
+OS_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 STATE = os.path.join(os.environ.get("XDG_STATE_HOME", HOME + "/.local/state"), "bapirlo")
 EXT_DIRS = [os.path.join(os.environ.get("XDG_DATA_HOME", HOME + "/.local/share"), "gnome-shell/extensions"),
             "/usr/share/gnome-shell/extensions"]
@@ -41,6 +43,7 @@ SYSTEM_UNITS = ["bapirlo-perfd.service", "bapirlo-cleanup.timer", "cronie.servic
 sys.path.insert(0, os.path.join(OS_DIR, "lib"))
 import bapirlo_health as health  # noqa: E402
 MIN_FREE_GB = health.MIN_FREE_GB
+LOCK_CHECK_SECONDS = 3
 
 
 def run(*cmd, timeout=10):
@@ -67,7 +70,8 @@ def ext_meta(uuid):
         p = os.path.join(d, uuid, "metadata.json")
         if os.path.isfile(p):
             try:
-                return json.load(open(p)), d.startswith("/usr")
+                with open(p) as f:
+                    return json.load(f), d.startswith("/usr")
             except (OSError, ValueError):
                 return {}, d.startswith("/usr")
     return None, False
@@ -83,7 +87,6 @@ def ext_state(uuid):
     if _EXT_STATES is None:
         _EXT_STATES = {}
         try:
-            import gi
             from gi.repository import Gio
             bus = Gio.bus_get_sync(Gio.BusType.SESSION)
             exts = bus.call_sync("org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell.Extensions", "ListExtensions",
@@ -239,8 +242,15 @@ def check_windows(rep):
     tool = "/usr/local/bin/bapirlo-windows"
     if not os.access(tool, os.X_OK):
         return
-    m = re.search(r"^UUID=([0-9A-Fa-f-]+)", open(tool).read(), re.M)
+    try:
+        with open(tool) as f:
+            contents = f.read()
+    except OSError as e:
+        rep.problem("Windows", f"can't read {tool}: {e.strerror or e}")
+        return
+    m = re.search(r"^UUID=([0-9A-Fa-f-]+)\s*$", contents, re.M)
     if not m:
+        rep.problem("Windows", "the Windows drive configuration has no valid UUID")
         return
     uuid = m.group(1)
     _, mp = run("findmnt", "-nro", "TARGET", "-S", f"UUID={uuid}")
@@ -357,6 +367,28 @@ class Report:
         return [i for i in self.items if i[0] == "problem"]
 
 
+def check_lock_action(rep):
+    """Request a real lock, then verify GNOME's lock screen actually became active."""
+    sec = "Screen lock test"
+    lockd = os.path.join(OS_DIR, "bin", "bapirlo-lockd")
+    code, output = run(lockd, "--lock-now", timeout=10)
+    if code != 0:
+        rep.problem(sec, "bapirlo-lockd could not lock this session" + (f": {output}" if output else ""))
+        return
+    deadline = time.monotonic() + LOCK_CHECK_SECONDS
+    while True:
+        check, active = run("gdbus", "call", "--session", "--dest", "org.gnome.ScreenSaver",
+                            "--object-path", "/org/gnome/ScreenSaver", "--method",
+                            "org.gnome.ScreenSaver.GetActive", timeout=2)
+        if check == 0 and re.search(r"\btrue\b", active, re.IGNORECASE):
+            rep.ok(sec, "GNOME confirmed the screen is locked; unlock it to continue")
+            return
+        if time.monotonic() >= deadline:
+            rep.problem(sec, "the lock request returned but GNOME did not report an active lock screen")
+            return
+        time.sleep(0.1)
+
+
 def main():
     args = sys.argv[1:]
     if "--disk" in args:
@@ -364,12 +396,17 @@ def main():
     major = shell_major()
     rep = Report()
     rep.ok("GNOME", f"GNOME Shell {major} on disk")
+    if "--test-lock" in args:
+        try:
+            check_lock_action(rep)
+        except Exception as e:  # a broken check must not hide the others
+            rep.problem("Screen lock test", f"lock check failed to run: {e}")
     for check in (lambda r: check_extensions(major, r), check_units, check_snapshots, check_disk,
                   check_battery, check_ssd, check_spicetify, check_windows, check_shell_log, check_security):
         try:
             check(rep)
         except Exception as e:  # a broken check must not hide the others
-            rep.info("Doctor", f"a check failed to run: {e}")
+            rep.problem("Doctor", f"a health check failed to run: {e}")
 
     if "--json" in args:
         json.dump([dict(level=a, section=b, message=c) for a, b, c in rep.items], sys.stdout, indent=1)

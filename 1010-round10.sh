@@ -79,7 +79,8 @@ running() { pgrep -x "$1" >/dev/null || pgrep -f "$2" >/dev/null; }
 mb() { du -sm "$@" 2>/dev/null | awk '{s+=$1} END {print s+0}'; }
 
 backup() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round10
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round10
   mkdir -p "$BK/files"
   gsettings get org.gnome.shell enabled-extensions > "$BK/enabled-extensions.txt"
   gsettings get org.gnome.shell disabled-extensions > "$BK/disabled-extensions.txt"

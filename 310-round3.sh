@@ -41,7 +41,7 @@ KEYS=("org.gnome.shell favorite-apps"
       "org.gnome.settings-daemon.plugins.color night-light-schedule-from"
       "org.gnome.settings-daemon.plugins.color night-light-schedule-to")
 PATHS=(/org/gnome/shell/extensions/arch-update/ /org/gnome/shell/extensions/bapirlo-ai/
-       $KB/bapirlo-shot/ $KB/bapirlo-pick/)
+       "$KB/bapirlo-shot/" "$KB/bapirlo-pick/")
 
 add_keybinding() {  # add_keybinding ID NAME COMMAND BINDING
   local p=$KB/$1/
@@ -61,7 +61,8 @@ PY
 
 apply() {
   pacman -Q satty wl-clipboard >/dev/null || { echo "Run 300-round3-install.sh first (satty/wl-clipboard missing)."; exit 1; }
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round3
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round3
   mkdir -p "$BK/files"
   dconf dump / > "$BK/full-dconf.ini"                 # complete safety copy (restore uses the keys below)
   backup_dconf "$BK" "${PATHS[@]}"
