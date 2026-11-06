@@ -44,7 +44,7 @@ if [ $pf -eq 1 ]; then
   printf '\n  %sNothing was changed.%s Press Enter to close.' "$D" "$N"; read -r _; exit 0
 elif [ $pf -eq 10 ]; then
   # shellcheck disable=SC2054 # paru accepts one comma-separated --ignore package list
-  HOLD=(--ignore=gnome-shell,mutter,gnome-session,gnome-settings-daemon,gnome-control-center,gdm,gjs,gnome-shell-extensions)
+  HOLD=(--ignore gnome-shell,mutter,gnome-session,gnome-settings-daemon,gnome-control-center,gdm,gjs,gnome-shell-extensions)
   printf '  %sGNOME stays on this version; everything else updates.%s\n\n' "$D" "$N"
 fi
 paru -Syu "${HOLD[@]}"

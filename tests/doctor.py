@@ -37,3 +37,18 @@ with mock.patch.object(doctor.os, "access", return_value=True), \
     report = doctor.Report()
     doctor.check_windows(report)
 assert report.problems and report.problems[0][1] == "Windows"
+
+# The opt-in lock test requests an actual lock and checks GNOME's active state,
+# instead of treating a running service as proof that locking works.
+with mock.patch.object(doctor, "run", side_effect=[(0, "locked"), (0, "(true,)")]) as run:
+    report = doctor.Report()
+    doctor.check_lock_action(report)
+assert not report.problems and report.items[-1][0] == "ok"
+assert run.call_args_list[0].args[1:] == ("--lock-now",)
+
+with mock.patch.object(doctor, "run", side_effect=[(0, "locked"), (0, "(false,)")]), \
+     mock.patch.object(doctor.time, "monotonic", side_effect=[0, doctor.LOCK_CHECK_SECONDS]), \
+     mock.patch.object(doctor.time, "sleep"):
+    report = doctor.Report()
+    doctor.check_lock_action(report)
+assert report.problems and "did not report an active lock screen" in report.problems[0][2]
