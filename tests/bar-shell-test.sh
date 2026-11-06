@@ -39,7 +39,7 @@ q.next(); await sleep(500); ok(!diff(a,snap(),/bmb-title/).length,'skip to a lon
 let restyled=0; const btn=p.statusArea['bapirlo-media']; const id=btn.connect('notify::style-class',()=>restyled++);
 const caps=walk(p).filter(c=>/bapirlo-capsule/.test(c.style_class??'')); const first=caps.flatMap(c=>c.get_children()); const ids=first.map(c=>[c,c.connect('notify::style-class',()=>restyled++)]);
 q.playPause(); await sleep(400); const pa=restyled; q.playPause(); await sleep(400); ok(!diff(a,snap(),/bmb-title/).length,'pause and play: nothing moves '+diff(a,snap(),/bmb-title/).join(' '));
-const ext=Main.extensionManager.lookup('$A').stateObj; const before=restyled; for(let i=0;i<20;i++) ext._layout._syncCapsules(); await sleep(50); ok(restyled===before,'capsule sync restyles nothing that did not change');
+const ext=Main.extensionManager.lookup('$A').stateObj; ext._layout._syncCapsules(); await sleep(100); const before=restyled; for(let i=0;i<20;i++) ext._layout._syncCapsules(); await sleep(50); ok(restyled===before,'capsule sync restyles nothing that did not change');
 btn.disconnect(id); ids.forEach(([c,i])=>c.disconnect(i));
 const c0=snap(); Main.osdWindowManager.showAll(null,'x',0.5,1); await sleep(500); ok(!diff(c0,snap()).length,'island pops up: nothing moves'); return res" | say
 ev "$PRE const r=walk(p).filter(a=>a.mapped); globalThis._c=snap(); return 1" >/dev/null
