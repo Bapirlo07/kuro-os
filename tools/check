@@ -239,7 +239,7 @@ def main():
                 sys.exit(f"no such branch: {a.ref}")
             subprocess.run(["git", "worktree", "add", "-q", "--detach", str(co), sha], check=True)
             try:
-                cmd = [sys.argv[0], "--base", a.base] + (["--full"] if a.full else [])
+                cmd = [str(Path(__file__).resolve()), "--base", a.base] + (["--full"] if a.full else [])
                 code = subprocess.run(cmd, cwd=co).returncode
                 merge = run(["git", "merge-tree", "--write-tree", "--name-only", a.base, sha])
                 print(f"[{' ok ' if merge.returncode == 0 else 'FAIL'}] merges cleanly into {a.base}")
