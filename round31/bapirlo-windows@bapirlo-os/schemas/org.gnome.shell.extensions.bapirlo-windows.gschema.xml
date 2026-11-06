@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.bapirlo-windows" path="/org/gnome/shell/extensions/bapirlo-windows/">
+    <key name="tabs-enabled" type="b"><default>true</default>
+      <summary>Window Tabs</summary></key>
+    <key name="tabs-drag" type="b"><default>true</default>
+      <summary>Drop a dragged window on another window's top edge to make tabs</summary></key>
+    <key name="tabs-join" type="as"><default><![CDATA[['<Super><Alt>j']]]></default>
+      <summary>Join the focused window with the one under it as tabs, or pull a tab out</summary></key>
+    <key name="tabs-next" type="as"><default><![CDATA[['<Super><Alt>bracketright']]]></default>
+      <summary>Next tab</summary></key>
+    <key name="tabs-prev" type="as"><default><![CDATA[['<Super><Alt>bracketleft']]]></default>
+      <summary>Previous tab</summary></key>
+    <key name="recall-enabled" type="b"><default>true</default>
+      <summary>Kuro Recall records which windows you use (on this PC only)</summary></key>
+    <key name="recall-paused" type="b"><default>false</default>
+      <summary>Recall paused</summary></key>
+    <key name="recall-days" type="i"><range min="1" max="365"/><default>30</default>
+      <summary>Days Recall keeps</summary></key>
+    <key name="recall-exclude" type="as">
+      <default>['org.keepassxc.KeePassXC.desktop', 'bitwarden.desktop', 'com.bitwarden.desktop.desktop', '1password.desktop', 'org.gnome.seahorse.Application.desktop', 'org.gnome.World.Secrets.desktop', 'proton-pass.desktop']</default>
+      <summary>Apps Recall never records (desktop ids)</summary></key>
+    <key name="recall-search" type="b"><default>true</default>
+      <summary>Show Recall matches in the overview / Kuro Search</summary></key>
+    <key name="recall-open" type="as"><default><![CDATA[['<Super><Alt>h']]]></default>
+      <summary>Open the Recall timeline</summary></key>
+    <key name="spaces-menu" type="as"><default><![CDATA[['<Super><Alt>space']]]></default>
+      <summary>Kuro Spaces: open the Spaces menu</summary></key>
+    <key name="touch-enabled" type="b"><default>true</default>
+      <summary>Kuro touchpad gestures (4-finger swipes, 3+ finger pinch, 4-finger hold)</summary></key>
+    <key name="touch-4-left" type="s"><default>'space-prev'</default><summary>4-finger swipe left</summary></key>
+    <key name="touch-4-right" type="s"><default>'space-next'</default><summary>4-finger swipe right</summary></key>
+    <key name="touch-4-down" type="s"><default>'desktop'</default><summary>4-finger swipe down</summary></key>
+    <key name="touch-4-up" type="s"><default>'restore'</default><summary>4-finger swipe up</summary></key>
+    <key name="touch-pinch-in" type="s"><default>'app-grid'</default><summary>3+ finger pinch in</summary></key>
+    <key name="touch-pinch-out" type="s"><default>'desktop'</default><summary>3+ finger spread</summary></key>
+    <key name="touch-hold-4" type="s"><default>'turbo'</default><summary>4-finger hold</summary></key>
+    <key name="switcher-enabled" type="b"><default>true</default>
+      <summary>Kuro Switcher on Super+Tab (live window previews)</summary></key>
+    <key name="switcher-alt-tab" type="b"><default>false</default>
+      <summary>Kuro Switcher on Alt+Tab too</summary></key>
+    <key name="privacy-toggle" type="as"><default><![CDATA[['<Super><Control>p']]]></default>
+      <summary>Kuro Privacy Screen on/off</summary></key>
+    <key name="privacy-mode-next" type="as"><default><![CDATA[['<Super><Control><Shift>p']]]></default>
+      <summary>Kuro Privacy Screen: next look (Spotlight / Focus / Hide all)</summary></key>
+    <key name="privacy-mode" type="s">
+      <choices><choice value="spotlight"/><choice value="focus"/><choice value="full"/></choices>
+      <default>'spotlight'</default><summary>Privacy screen look</summary></key>
+    <key name="privacy-auto" type="b"><default>true</default>
+      <summary>Sensitive windows get the spotlight frost on their own</summary></key>
+    <key name="privacy-auto-apps" type="as">
+      <default>['org.keepassxc.KeePassXC.desktop', 'bitwarden.desktop', 'com.bitwarden.desktop.desktop', '1password.desktop', 'org.gnome.World.Secrets.desktop', 'proton-pass.desktop', 'org.gnome.seahorse.Application.desktop']</default>
+      <summary>Apps that are always frosted (spotlight) — .desktop ids</summary></key>
+    <key name="privacy-auto-titles" type="as">
+      <default>['online banking', 'internet banking', 'paypal', 'monzo', 'revolut', 'barclays', 'hsbc', 'lloyds', 'natwest', 'santander', 'nationwide', 'starling', 'halifax', 'password manager']</default>
+      <summary>Window titles (e.g. browser tabs) that are always frosted — lower-case words</summary></key>
+    <key name="privacy-on" type="b"><default>false</default>
+      <summary>Privacy screen showing (always starts off at log in)</summary></key>
+    <key name="privacy-width" type="i"><range min="200" max="4000"/><default>760</default>
+      <summary>Clear reading window width (px; Super+Shift+scroll)</summary></key>
+    <key name="privacy-height" type="i"><range min="60" max="3000"/><default>260</default>
+      <summary>Clear reading window height (px; Super+scroll)</summary></key>
+  </schema>
+</schemalist>

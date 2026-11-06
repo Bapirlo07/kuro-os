@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""Kuro Quick Look — press Space on a file in Files to see it straight away, without opening an app.
+
+Takes over Files' previewer slot (D-Bus org.gnome.NautilusPreviewer, the one GNOME's "sushi" normally fills):
+  images (zoom with scroll / pinch), videos and music (plays at once), PDFs (every page, scroll), text and code
+  (syntax colours), folders (what's inside + total size), archives (the file list, nothing unpacked) and
+  anything else (its thumbnail or icon + details).
+
+Keys:  Space / Esc close · ← → ↑ ↓ next file (Files moves its selection) · Enter open in its app · F2 rename
+       Delete move to the wastebasket · Ctrl+C copy the path
+  kuro-quicklook                 the D-Bus service (Files starts it on the first Space)
+  kuro-quicklook FILE            preview one file by hand
+Remove ~/.local/share/dbus-1/services/org.gnome.NautilusPreviewer.service to give the slot back to sushi.
+"""
+import mimetypes
+import os
+import subprocess
+import sys
+import time
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("GtkSource", "5")
+gi.require_version("Poppler", "0.18")
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, GtkSource, Pango, Poppler  # noqa: E402
+
+try:
+    gi.require_version("GdkWayland", "4.0")
+    from gi.repository import GdkWayland  # noqa: E402
+except (ValueError, ImportError):
+    GdkWayland = None
+
+APP_ID = "os.bapirlo.QuickLook"
+BUS_NAME = "org.gnome.NautilusPreviewer"
+OBJ = "/org/gnome/NautilusPreviewer"
+IFACE = "org.gnome.NautilusPreviewer2"
+IDLE_QUIT_S = 60                     # hidden this long → exit (Files starts it again on the next Space)
+TEXT_MAX = 2 * 1024 * 1024           # show at most the first 2 MB of a text file
+PDF_PAGES = 40                       # pages rendered (lazily, as they scroll into view)
+DIR_MAX = 400                        # folder entries listed
+
+XML = f"""<node><interface name="{IFACE}">
+  <method name="ShowFile"><arg type="s" name="uri" direction="in"/><arg type="s" name="windowHandle" direction="in"/>
+    <arg type="b" name="closeIfAlreadyShown" direction="in"/><arg type="s" name="activationToken" direction="in"/></method>
+  <method name="Close"/>
+  <signal name="SelectionEvent"><arg type="u" name="direction"/></signal>
+  <signal name="NavigateTo"><arg type="s" name="uri"/></signal>
+  <signal name="Rename"><arg type="s" name="uri"/></signal>
+  <signal name="Trash"><arg type="s" name="uri"/></signal>
+  <property type="s" name="ParentHandle" access="read"/>
+  <property type="b" name="Visible" access="read"/>
+</interface></node>"""
+
+CSS = """
+window.kql { background-color: rgba(14,10,13,0.97); color: #F2E9EC; border-radius: 16px; }
+window.kql .top { padding: 10px 14px 10px 18px; border-bottom: 1px solid rgba(225,29,46,0.22);
+  background-image: linear-gradient(90deg, rgba(225,29,46,0.20), rgba(14,10,13,0) 60%); }
+window.kql .name { font-weight: 800; font-size: 12pt; }
+window.kql .meta { font-size: 9pt; color: rgba(242,233,236,0.62); }
+window.kql .kbd { font-family: monospace; font-size: 8.5pt; color: #FF4655; }
+window.kql button.open { background-color: #E11D2E; color: white; border-radius: 9px; padding: 4px 12px; font-weight: 700; }
+window.kql button.open:hover { background-color: #FF4655; }
+window.kql button.flat { border-radius: 9px; }
+window.kql .stage { background-color: rgba(0,0,0,0.25); }
+window.kql textview, window.kql textview text { background-color: transparent; font-family: "JetBrains Mono", monospace; font-size: 10pt; }
+window.kql .page { background-color: white; box-shadow: 0 4px 18px rgba(0,0,0,0.5); }
+window.kql .row { padding: 5px 14px; border-radius: 8px; }
+window.kql .row:hover { background-color: rgba(242,233,236,0.06); }
+window.kql .rowsize { color: rgba(242,233,236,0.55); font-size: 9pt; font-feature-settings: "tnum"; }
+window.kql .big { font-size: 15pt; font-weight: 800; }
+window.kql .dim { color: rgba(242,233,236,0.6); }
+window.kql .badge { font-size: 8pt; font-weight: 800; letter-spacing: 1px; color: #E11D2E; }
+"""
+
+TEXTISH = ("application/json", "application/xml", "application/javascript", "application/x-shellscript",
+           "application/x-yaml", "application/toml", "application/x-desktop", "application/sql", "application/x-php",
+           "application/x-python", "application/x-ruby", "application/x-perl", "application/x-m4", "application/xhtml+xml",
+           "application/x-subrip", "application/x-ipynb+json", "application/x-trash", "application/x-zerosize")
+ARCHIVES = ("application/zip", "application/x-tar", "application/x-compressed-tar", "application/x-bzip-compressed-tar",
+            "application/x-xz-compressed-tar", "application/x-zstd-compressed-tar", "application/x-7z-compressed",
+            "application/vnd.rar", "application/x-rar", "application/java-archive", "application/vnd.android.package-archive",
+            "application/x-cpio", "application/x-iso9660-image", "application/gzip", "application/x-lzma-compressed-tar")
+
+
+def human(n):
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "bytes" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def when(t):
+    if not t:
+        return ""
+    d = GLib.DateTime.new_from_unix_local(int(t))
+    now = GLib.DateTime.new_now_local()
+    if d.format("%F") == now.format("%F"):
+        return "today " + d.format("%H:%M")
+    return d.format("%-d %b %Y, %H:%M")
+
+
+class Preview(Adw.Application):
+    def __init__(self, service):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.service = service
+        self.win = None
+        self.uri = None
+        self.parent = ""
+        self.visible = False
+        self.conn = None
+        self.reg = 0
+        self.gen = 0                    # bumps on every ShowFile, so a slow load never lands on the next file
+        self.hidden_since = time.monotonic()
+        self.player = None
+
+    # ---------------------------------------------------------------- D-Bus
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        prov = Gtk.CssProvider()
+        prov.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), prov,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.hold()
+        if self.service:
+            Gio.bus_own_name(Gio.BusType.SESSION, BUS_NAME, Gio.BusNameOwnerFlags.REPLACE,
+                             self.on_bus, None, lambda *_: self.quit())
+            GLib.timeout_add_seconds(10, self.idle_check)
+
+    def do_activate(self):
+        pass
+
+    def on_bus(self, conn, _name):
+        self.conn = conn
+        info = Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0]
+        self.reg = conn.register_object(OBJ, info, self.on_call, self.on_get, None)
+
+    def on_call(self, _conn, _sender, _path, _iface, method, params, inv):
+        if method == "ShowFile":
+            uri, handle, close_if, token = params.unpack()
+            inv.return_value(None)
+            GLib.idle_add(lambda: self.show_file(uri, handle, close_if, token) and False)
+        elif method == "Close":
+            inv.return_value(None)
+            GLib.idle_add(lambda: self.close() and False)
+        else:
+            inv.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+
+    def on_get(self, _conn, _sender, _path, _iface, prop):
+        if prop == "ParentHandle":
+            return GLib.Variant("s", self.parent)
+        if prop == "Visible":
+            return GLib.Variant("b", self.visible)
+        return None
+
+    def emit(self, signal, value, sig):
+        if self.conn:
+            self.conn.emit_signal(None, OBJ, IFACE, signal, GLib.Variant(f"({sig})", (value,)))
+
+    def set_visible(self, on):
+        if self.visible == on:
+            return
+        self.visible = on
+        if not on:
+            self.hidden_since = time.monotonic()
+        if self.conn:
+            self.conn.emit_signal(None, OBJ, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                                  GLib.Variant("(sa{sv}as)", (IFACE, {"Visible": GLib.Variant("b", on)}, [])))
+
+    def idle_check(self):
+        if not self.visible and time.monotonic() - self.hidden_since > IDLE_QUIT_S:
+            self.quit()
+            return False
+        return True
+
+    # ---------------------------------------------------------------- window
+    def ensure_window(self):
+        if self.win:
+            return
+        self.win = Adw.Window(application=self, title="Quick Look", default_width=980, default_height=720)
+        self.win.add_css_class("kql")
+        self.win.set_hide_on_close(True)
+        self.win.connect("close-request", lambda *_: (self.close(), True)[1])
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        top = Gtk.Box(spacing=12)
+        top.add_css_class("top")
+        self.icon = Gtk.Image(pixel_size=32)
+        top.append(self.icon)
+        names = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER)
+        self.name = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)
+        self.name.add_css_class("name")
+        self.meta = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.meta.add_css_class("meta")
+        names.append(self.name)
+        names.append(self.meta)
+        top.append(names)
+        hint = Gtk.Label(label="← → next · ⏎ open · esc close")
+        hint.add_css_class("kbd")
+        top.append(hint)
+        self.open_btn = Gtk.Button(label="Open")
+        self.open_btn.add_css_class("open")
+        self.open_btn.connect("clicked", lambda *_: self.open_default())
+        top.append(self.open_btn)
+        closeb = Gtk.Button(icon_name="window-close-symbolic")
+        closeb.add_css_class("flat")
+        closeb.connect("clicked", lambda *_: self.close())
+        top.append(closeb)
+        hd = Gtk.WindowHandle(child=top)
+        box.append(hd)
+        self.stage = Gtk.Stack(vexpand=True, hexpand=True, transition_type=Gtk.StackTransitionType.CROSSFADE,
+                               transition_duration=120)
+        self.stage.add_css_class("stage")
+        box.append(self.stage)
+        self.win.set_content(box)
+
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_key)
+        self.win.add_controller(keys)
+
+    def on_key(self, _c, keyval, _code, state):
+        ctrl = state & Gdk.ModifierType.CONTROL_MASK
+        k = Gdk.keyval_name(keyval)
+        if os.environ.get("KQL_DEBUG"):
+            print(f"key {k}", file=sys.stderr, flush=True)
+        if k in ("space", "Escape") and not ctrl:
+            self.close()
+        elif k in ("Left", "Right", "Up", "Down") and not ctrl:
+            if self._scrolls_itself(k):
+                return False
+            self.emit("SelectionEvent", {"Up": 2, "Down": 3, "Left": 4, "Right": 5}[k], "u")
+        elif k in ("Return", "KP_Enter"):
+            self.open_default()
+        elif k == "F2":
+            self.emit("Rename", self.uri, "s")
+            self.close()
+        elif k == "Delete":
+            self.emit("Trash", self.uri, "s")
+        elif ctrl and k in ("c", "C"):
+            path = Gio.File.new_for_uri(self.uri).get_path() or self.uri
+            Gdk.Display.get_default().get_clipboard().set(path)
+        else:
+            return False
+        return True
+
+    def _scrolls_itself(self, k):
+        """Up/Down inside a long text or PDF scroll it; at the very end they move to the next file."""
+        if k not in ("Up", "Down") or not isinstance(self.stage.get_visible_child(), Gtk.ScrolledWindow):
+            return False
+        adj = self.stage.get_visible_child().get_vadjustment()
+        if adj.get_upper() - adj.get_page_size() <= 1:
+            return False
+        at_top = adj.get_value() <= 0.5
+        at_end = adj.get_value() >= adj.get_upper() - adj.get_page_size() - 0.5
+        return not ((k == "Up" and at_top) or (k == "Down" and at_end))
+
+    def close(self):
+        self.stop_media()
+        if self.win:
+            self.win.set_visible(False)
+        self.set_visible(False)
+        if not self.service:
+            self.quit()
+
+    def stop_media(self):
+        if self.player:
+            try:
+                self.player.get_media_stream() and self.player.get_media_stream().pause()
+            except Exception:
+                pass
+            self.player = None
+
+    def open_default(self):
+        if self.uri:
+            try:
+                Gio.AppInfo.launch_default_for_uri(self.uri, None)
+            except GLib.Error:
+                subprocess.Popen(["gio", "open", self.uri], start_new_session=True)
+        self.close()
+
+    def attach_parent(self, handle):
+        if not handle or not GdkWayland or not handle.startswith("wayland:"):
+            return
+        surface = self.win.get_surface()
+        if surface and isinstance(surface, GdkWayland.WaylandToplevel):
+            try:
+                surface.set_transient_for_exported(handle[len("wayland:"):])
+            except Exception:
+                pass
+
+    # ---------------------------------------------------------------- show
+    def show_file(self, uri, handle="", close_if=False, token=""):
+        self.ensure_window()
+        if close_if and self.visible and uri == self.uri:
+            self.close()
+            return
+        self.uri = uri
+        self.parent = handle
+        self.gen += 1
+        gen = self.gen
+        self.stop_media()
+        f = Gio.File.new_for_uri(uri)
+        try:
+            info = f.query_info("standard::*,time::modified,thumbnail::path,access::can-trash", Gio.FileQueryInfoFlags.NONE, None)
+        except GLib.Error as e:
+            self.render_message("dialog-warning-symbolic", "Can't open this", e.message)
+            info = None
+        if info:
+            ctype = info.get_content_type() or "application/octet-stream"
+            mime = Gio.content_type_get_mime_type(ctype) or ctype
+            self.name.set_label(info.get_display_name())
+            gicon = info.get_icon()
+            self.icon.set_from_gicon(gicon) if gicon else self.icon.set_from_icon_name("text-x-generic")
+            kind = Gio.content_type_get_description(ctype)
+            is_dir = info.get_file_type() == Gio.FileType.DIRECTORY
+            size = "" if is_dir else human(info.get_size())
+            mod = when(info.get_attribute_uint64("time::modified"))
+            self.meta.set_label(" · ".join(x for x in (kind, size, mod) if x))
+            app = None if is_dir else Gio.AppInfo.get_default_for_type(ctype, False)
+            self.open_btn.set_label(f"Open in {app.get_name()}" if app else "Open")
+            self.render(f, info, mime, is_dir, gen)
+        if not self.visible:
+            if token:
+                self.win.set_startup_id(token)
+            self.win.present()
+            GLib.idle_add(lambda: self.attach_parent(handle) and False)
+        self.set_visible(True)
+
+    def swap(self, widget):
+        old = self.stage.get_visible_child()
+        name = f"p{self.gen}"
+        self.stage.add_named(widget, name)
+        self.stage.set_visible_child_name(name)
+        if old:
+            GLib.timeout_add(200, lambda: (old.get_parent() and self.stage.remove(old), False)[1])
+
+    def render(self, f, info, mime, is_dir, gen):
+        path = f.get_path()
+        try:
+            if is_dir:
+                return self.render_dir(f, gen)
+            if mime.startswith("image/"):
+                return self.render_image(f, info)
+            if mime.startswith(("video/", "audio/")):
+                return self.render_media(f, info, mime)
+            if mime == "application/pdf":
+                return self.render_pdf(f)
+            if mime in ARCHIVES and path:
+                return self.render_archive(path, gen)
+            if mime.startswith("text/") or mime in TEXTISH or Gio.content_type_is_a(mime, "text/plain"):
+                return self.render_text(f, info)
+        except Exception as e:      # never leave Files with a broken window — fall back to the details card
+            print(f"kuro-quicklook: {mime}: {e!r}", file=sys.stderr)
+        self.render_card(f, info)
+
+    # images: fit to the window, scroll / pinch to zoom
+    def render_image(self, f, info):
+        tex = Gdk.Texture.new_from_file(f)
+        pic = Gtk.Picture(paintable=tex, can_shrink=True, content_fit=Gtk.ContentFit.CONTAIN, hexpand=True, vexpand=True)
+        scroll = Gtk.ScrolledWindow(child=pic)
+        self._zoom = 1.0
+        w, h = tex.get_width(), tex.get_height()
+        self.meta.set_label(self.meta.get_label() + f" · {w} × {h}")
+
+        def zoom(factor):
+            self._zoom = max(1.0, min(8.0, self._zoom * factor))
+            if self._zoom == 1.0:
+                pic.set_size_request(-1, -1)
+                pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+            else:
+                aw, ah = scroll.get_width() or w, scroll.get_height() or h
+                s = min(aw / w, ah / h) * self._zoom
+                pic.set_size_request(int(w * s), int(h * s))
+                pic.set_content_fit(Gtk.ContentFit.FILL)
+        sc = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.VERTICAL)
+        sc.connect("scroll", lambda _c, _dx, dy: (zoom(0.9 if dy > 0 else 1.1), True)[1])
+        pic.add_controller(sc)
+        pinch = Gtk.GestureZoom()
+        pinch.connect("scale-changed", lambda _g, s: zoom(1 + (s - 1) * 0.08))
+        pic.add_controller(pinch)
+        self.swap(scroll)
+        self.fit(w, h)
+
+    def fit(self, w, h, extra_h=64):
+        """Size the window to the picture (up to 80 % of the screen)."""
+        mon = Gdk.Display.get_default().get_monitors().get_item(0)
+        geo = mon.get_geometry() if mon else None
+        maxw, maxh = (int(geo.width * 0.8), int(geo.height * 0.8)) if geo else (1600, 1000)
+        s = min(1.0, maxw / max(w, 1), (maxh - extra_h) / max(h, 1))
+        self.win.set_default_size(max(520, int(w * s)), max(360, int(h * s) + extra_h))
+
+    def render_media(self, f, info, mime):
+        video = Gtk.Video(file=f, autoplay=True, hexpand=True, vexpand=True, graphics_offload=Gtk.GraphicsOffloadEnabled.ENABLED)
+        self.player = video
+        if mime.startswith("audio/"):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, valign=Gtk.Align.CENTER, margin_start=40, margin_end=40)
+            art = Gtk.Image(gicon=info.get_icon(), pixel_size=160)
+            thumb = info.get_attribute_byte_string("thumbnail::path")
+            if thumb and os.path.exists(thumb):
+                art = Gtk.Picture.new_for_filename(thumb)
+                art.set_size_request(220, 220)
+                art.set_content_fit(Gtk.ContentFit.COVER)
+            box.append(art)
+            video.set_vexpand(False)
+            video.set_size_request(-1, 60)
+            box.append(video)
+            self.swap(box)
+            self.win.set_default_size(620, 460)
+        else:
+            self.swap(video)
+            self.win.set_default_size(1120, 700)
+
+    def render_pdf(self, f):
+        doc = Poppler.Document.new_from_gfile(f, None, None)
+        n = doc.get_n_pages()
+        self.meta.set_label(self.meta.get_label() + f" · {n} page{'s' if n != 1 else ''}")
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, margin_top=18, margin_bottom=18,
+                      halign=Gtk.Align.CENTER)
+        width = 760
+        for i in range(min(n, PDF_PAGES)):
+            page = doc.get_page(i)
+            pw, ph = page.get_size()
+            area = Gtk.DrawingArea(content_width=width, content_height=int(width * ph / pw))
+            area.add_css_class("page")
+
+            def draw(_a, cr, w, h, page=page, pw=pw):
+                cr.set_source_rgb(1, 1, 1)
+                cr.paint()
+                cr.scale(w / pw, w / pw)
+                page.render(cr)
+            area.set_draw_func(draw)
+            col.append(area)
+        if n > PDF_PAGES:
+            more = Gtk.Label(label=f"…and {n - PDF_PAGES} more pages — press Enter to open the whole file")
+            more.add_css_class("dim")
+            col.append(more)
+        self.swap(Gtk.ScrolledWindow(child=col, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.win.set_default_size(860, 900)
+
+    def render_text(self, f, info):
+        ok, data, _ = f.load_contents(None)
+        data = bytes(data[:TEXT_MAX])
+        text = data.decode("utf-8", errors="replace")
+        buf = GtkSource.Buffer()
+        lm = GtkSource.LanguageManager.get_default()
+        lang = lm.guess_language(info.get_display_name(), info.get_content_type())
+        if lang:
+            buf.set_language(lang)
+        scheme = GtkSource.StyleSchemeManager.get_default().get_scheme("Adwaita-dark") or \
+            GtkSource.StyleSchemeManager.get_default().get_scheme("oblivion")
+        if scheme:
+            buf.set_style_scheme(scheme)
+        buf.set_text(text)
+        view = GtkSource.View(buffer=buf, editable=False, cursor_visible=False, monospace=True, show_line_numbers=True,
+                              wrap_mode=Gtk.WrapMode.WORD_CHAR, left_margin=10, top_margin=10, bottom_margin=10)
+        lines = text.count("\n") + 1
+        extra = f" · {lines:,} lines" + (" · first 2 MB" if info.get_size() > TEXT_MAX else "")
+        self.meta.set_label(self.meta.get_label() + extra)
+        self.swap(Gtk.ScrolledWindow(child=view))
+        self.win.set_default_size(980, 760)
+
+    def render_dir(self, f, gen):
+        lst = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        lst.add_css_class("navigation-sidebar")
+        head = Gtk.Label(xalign=0, margin_start=16, margin_top=12, margin_bottom=6)
+        head.add_css_class("badge")
+        head.set_label("INSIDE")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.append(head)
+        box.append(lst)
+        self.swap(Gtk.ScrolledWindow(child=box, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.win.set_default_size(640, 620)
+        state = {"n": 0, "dirs": 0, "bytes": 0}
+
+        def add(child):
+            row = Gtk.Box(spacing=10)
+            row.add_css_class("row")
+            row.append(Gtk.Image(gicon=child.get_icon(), pixel_size=22))
+            name = Gtk.Label(label=child.get_display_name(), xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.MIDDLE)
+            row.append(name)
+            isdir = child.get_file_type() == Gio.FileType.DIRECTORY
+            sz = Gtk.Label(label="folder" if isdir else human(child.get_size()))
+            sz.add_css_class("rowsize")
+            row.append(sz)
+            lst.append(row)
+
+        def got(en, res):
+            if gen != self.gen:
+                return
+            try:
+                infos = en.next_files_finish(res)
+            except GLib.Error:
+                infos = []
+            for ci in sorted(infos, key=lambda i: (i.get_file_type() != Gio.FileType.DIRECTORY, i.get_display_name().lower())):
+                if ci.get_is_hidden():
+                    continue
+                state["n"] += 1
+                if ci.get_file_type() == Gio.FileType.DIRECTORY:
+                    state["dirs"] += 1
+                else:
+                    state["bytes"] += ci.get_size()
+                if state["n"] <= DIR_MAX:
+                    add(ci)
+            files = state["n"] - state["dirs"]
+            self.meta.set_label(f"Folder · {state['dirs']} folder{'s' if state['dirs'] != 1 else ''}, "
+                                f"{files} file{'s' if files != 1 else ''} · {human(state['bytes'])} (top level)")
+            if infos:
+                en.next_files_async(200, GLib.PRIORITY_DEFAULT, None, got)
+            elif state["n"] == 0:
+                empty = Gtk.Label(label="This folder is empty", margin_top=30)
+                empty.add_css_class("dim")
+                box.append(empty)
+
+        def opened(src, res):
+            try:
+                en = src.enumerate_children_finish(res)
+            except GLib.Error as e:
+                self.render_message("folder-symbolic", "Can't look inside", e.message)
+                return
+            en.next_files_async(200, GLib.PRIORITY_DEFAULT, None, got)
+        f.enumerate_children_async("standard::*", Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_DEFAULT, None, opened)
+
+    def render_archive(self, path, gen):
+        buf = Gtk.TextBuffer()
+        view = Gtk.TextView(buffer=buf, editable=False, cursor_visible=False, monospace=True, left_margin=14, top_margin=12)
+        self.swap(Gtk.ScrolledWindow(child=view))
+        self.win.set_default_size(760, 640)
+        buf.set_text("Reading the archive…")
+        proc = Gio.Subprocess.new(["bsdtar", "-tvf", path], Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+
+        def done(p, res):
+            if gen != self.gen:
+                return
+            try:
+                _, out, _ = p.communicate_utf8_finish(res)
+            except GLib.Error:
+                out = ""
+            lines = [ln for ln in (out or "").splitlines() if ln.strip()]
+            if not lines:
+                buf.set_text("Can't list this archive (it may be encrypted or not an archive).")
+                return
+            names = []
+            for ln in lines[:2000]:
+                parts = ln.split(None, 8)
+                if len(parts) == 9:
+                    size = int(parts[4]) if parts[4].isdigit() else 0
+                    names.append(f"{human(size):>10}   {parts[8]}" if not parts[8].endswith("/") else f"{'':>10}   {parts[8]}")
+                else:
+                    names.append(ln)
+            buf.set_text("\n".join(names) + (f"\n… and {len(lines) - 2000} more" if len(lines) > 2000 else ""))
+            self.meta.set_label(self.meta.get_label() + f" · {len(lines):,} item{'s' if len(lines) != 1 else ''} inside")
+        proc.communicate_utf8_async(None, None, done)
+
+    def render_card(self, f, info):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+        thumb = info.get_attribute_byte_string("thumbnail::path")
+        if thumb and os.path.exists(thumb):
+            pic = Gtk.Picture.new_for_filename(thumb)
+            pic.set_size_request(320, 320)
+            pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+            box.append(pic)
+        else:
+            box.append(Gtk.Image(gicon=info.get_icon(), pixel_size=160))
+        name = Gtk.Label(label=info.get_display_name(), wrap=True, justify=Gtk.Justification.CENTER)
+        name.add_css_class("big")
+        box.append(name)
+        sub = Gtk.Label(label=self.meta.get_label(), wrap=True, justify=Gtk.Justification.CENTER)
+        sub.add_css_class("dim")
+        box.append(sub)
+        path = f.get_path()
+        if path:
+            where = Gtk.Label(label=os.path.dirname(path).replace(os.path.expanduser("~"), "~"), selectable=True)
+            where.add_css_class("kbd")
+            box.append(where)
+        self.swap(box)
+        self.win.set_default_size(620, 560)
+
+    def render_message(self, icon, title, sub):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, valign=Gtk.Align.CENTER)
+        box.append(Gtk.Image(icon_name=icon, pixel_size=64))
+        t = Gtk.Label(label=title)
+        t.add_css_class("big")
+        box.append(t)
+        s = Gtk.Label(label=sub, wrap=True)
+        s.add_css_class("dim")
+        box.append(s)
+        self.swap(box)
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if args:
+        app = Preview(service=False)
+        target = Gio.File.new_for_commandline_arg(args[0]).get_uri()
+        app.connect("activate", lambda a: a.show_file(target))
+        return app.run([sys.argv[0]])
+    return Preview(service=True).run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

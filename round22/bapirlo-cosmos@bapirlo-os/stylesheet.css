@@ -50,3 +50,21 @@
   caret-color: #fff;
 }
 .kuro-const-entry:focus { border-color: rgba(228, 0, 61, 0.85); }
+
+/* Smoothness meter (round 32) — ink #0E0A0D · crimson #E11D2E · ember #FF4655 · paper #F2E9EC */
+.km-chip { spacing: 5px; }
+.km-dot { width: 8px; height: 8px; border-radius: 4px; background-color: #5BD69A; }
+.km-dot.warn { background-color: #F5B94A; }
+.km-dot.bad { background-color: #FF4655; }
+.km-label { font-size: 9.5pt; font-weight: 700; color: #F2E9EC; font-feature-settings: "tnum"; min-width: 22px; }
+.km-menu { min-width: 420px; }
+.km-head { font-size: 8.5pt; font-weight: 800; letter-spacing: 1px; color: #E11D2E; }
+.km-now { font-weight: 700; color: #F2E9EC; }
+.km-dim { color: rgba(242, 233, 236, 0.6); }
+.km-row { spacing: 12px; }
+.km-time { font-size: 9.5pt; color: rgba(242, 233, 236, 0.55); font-feature-settings: "tnum"; }
+.km-ms { font-size: 9.5pt; font-weight: 700; min-width: 52px; color: #F2E9EC; font-feature-settings: "tnum"; }
+.km-ms.warn { color: #F5B94A; }
+.km-ms.bad { color: #FF4655; }
+.km-why { font-size: 9.5pt; color: #F2E9EC; }
+.km-tip { font-size: 9pt; color: rgba(242, 233, 236, 0.7); }

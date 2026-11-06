@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Kuro Battery
+Comment=Time left at your pace, when to charge, and which apps drain the battery
+Exec=@REPO@/apps/battery/kuro-battery
+Icon=kuro-battery
+Categories=System;Monitor;
+Keywords=battery;power;drain;charge;energy;
+StartupNotify=true

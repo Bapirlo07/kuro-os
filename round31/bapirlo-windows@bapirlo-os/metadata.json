@@ -1,0 +1,10 @@
+{
+  "uuid": "bapirlo-windows@bapirlo-os",
+  "name": "Kuro Windows",
+  "description": "Kuro OS: Window Tabs — drag a window onto another one's top edge (or Super+Alt+J) and they share one frame as tabs. Kuro Recall — a private, local timeline of what you had open, searchable from Kuro Search (Super+Alt+H opens it).",
+  "shell-version": ["50", "51"],
+  "settings-schema": "org.gnome.shell.extensions.bapirlo-windows",
+  "session-modes": ["user", "unlock-dialog"],
+  "version": 1,
+  "url": "https://github.com/Bapirlo07/kuro-os"
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Kuro Recall
+GenericName=Activity timeline
+Comment=What you had open, day by day — private, on this PC only
+Exec=@REPO@/apps/recall/kuro-recall
+Icon=kuro-recall
+Categories=Utility;GNOME;GTK;
+Keywords=recall;history;timeline;activity;what was I doing;yesterday;
+StartupNotify=true

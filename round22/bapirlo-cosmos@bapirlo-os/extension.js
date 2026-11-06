@@ -13,6 +13,7 @@
 //   constellation.js Super+Shift+Space: apps as stars, linked by how you use them              constellation-key
 //   living.js        dock glow / dust by use, a garden that grows on the wallpaper             living
 //                    (+ bin/bapirlo-living: moss on ignored folders)
+//   meter.js         Smoothness meter (round 32): top-bar dot + fps, click for hitches and their cause   meter
 //   smooth.js        Smooth Guard: shell stutters / battery low → Lite (effects + live video pause)  smooth-guard
 // D-Bus (session, org.bapirlo.Cosmos /org/bapirlo/Cosmos): BlackHole(s corner) BlackHoleTitle(s corner, s title)
 //   Supernova() Wormhole()
@@ -36,6 +37,7 @@ import {Aurora} from './aurora.js';
 import {Constellation} from './constellation.js';
 import {Living} from './living.js';
 import {SmoothGuard} from './smooth.js';
+import {Meter} from './meter.js';
 
 const IFACE = `<node><interface name="org.bapirlo.Cosmos">
   <method name="BlackHole"><arg type="s" direction="in" name="corner"/><arg type="b" direction="out"/></method>
@@ -77,6 +79,7 @@ export default class KuroCosmosExtension extends Extension {
         };
         const p = this._parts;
         this._smooth = safe('smooth guard', () => new SmoothGuard(s, p));
+        this._meter = safe('smoothness meter', () => new Meter(s));
 
         const mode = Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW;
         const flags = Meta.KeyBindingFlags.IGNORE_AUTOREPEAT;
@@ -137,6 +140,12 @@ export default class KuroCosmosExtension extends Extension {
         this._owner = 0;
         this._dbus?.unexport();
         this._dbus = null;
+        try {
+            this._meter?.destroy();
+        } catch (e) {
+            console.error(`Kuro Cosmos: meter destroy: ${e.stack ?? e}`);
+        }
+        this._meter = null;
         try {
             this._smooth?.destroy();
         } catch (e) {

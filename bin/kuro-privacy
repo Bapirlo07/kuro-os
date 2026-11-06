@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Kuro Privacy Screen — frosted glass over your windows (Super+Ctrl+P; Super+Ctrl+Shift+P = next look).
+#   kuro-privacy [toggle|on|off|status|spotlight|focus|full|auto on|off|size W H]
+# status exits 0 when on (the Control Centre tile reads that).
+set -euo pipefail
+DIR=${KURO_WINDOWS_SCHEMAS:-$HOME/.local/share/gnome-shell/extensions/bapirlo-windows@bapirlo-os/schemas}
+S=org.gnome.shell.extensions.bapirlo-windows
+g() { gsettings --schemadir "$DIR" "$@"; }
+on() { [[ $(g get $S privacy-on) == true ]]; }
+case ${1:-toggle} in
+  on) g set $S privacy-on true ;;
+  off) g set $S privacy-on false ;;
+  toggle) on && g set $S privacy-on false || g set $S privacy-on true ;;
+  status) if on; then echo "on ($(g get $S privacy-mode | tr -d "'"))"; else echo off; exit 1; fi ;;
+  spotlight|focus|full) g set $S privacy-mode "$1"; g set $S privacy-on true ;;
+  auto) case ${2:-} in on) g set $S privacy-auto true ;; off) g set $S privacy-auto false ;; *) g get $S privacy-auto ;; esac ;;
+  size) g set $S privacy-width "${2:?width}"; g set $S privacy-height "${3:?height}" ;;
+  *) sed -n 2,4p "$0"; exit 2 ;;
+esac

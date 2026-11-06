@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Kuro Battery — Battery Brain's window: time left at your pace, when to charge, the last 24 h, which apps
+drained it today, and the background saver.  (Data: lib/kuro_battery.py, recorded by kuro-power.service.)"""
+import os
+import sys
+import time
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, GLib, Gtk, Pango  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+import kuro_battery as K  # noqa: E402
+
+CSS = """
+window.kb { background-color: #0E0A0D; color: #F2E9EC; }
+.kb .hero { padding: 22px 26px; border-radius: 18px; border: 1px solid rgba(225,29,46,0.28);
+  background-image: linear-gradient(150deg, rgba(225,29,46,0.30), rgba(14,10,13,0) 70%); }
+.kb .brand { font-size: 8.5pt; font-weight: 800; letter-spacing: 2px; color: #E11D2E; }
+.kb .huge { font-size: 34pt; font-weight: 800; }
+.kb .sub { font-size: 11pt; color: rgba(242,233,236,0.75); }
+.kb .card { padding: 16px 18px; border-radius: 14px; background-color: rgba(22,16,21,0.94);
+  border: 1px solid rgba(225,29,46,0.20); }
+.kb .head { font-weight: 800; font-size: 11pt; }
+.kb .dim { color: rgba(242,233,236,0.58); font-size: 9.5pt; }
+.kb .num { font-feature-settings: "tnum"; font-size: 10pt; color: rgba(242,233,236,0.8); }
+.kb progressbar trough { min-height: 8px; border-radius: 4px; background-color: rgba(242,233,236,0.08); }
+.kb progressbar progress { min-height: 8px; border-radius: 4px; background-color: #E11D2E; }
+.kb progressbar.sys progress { background-color: rgba(242,233,236,0.35); }
+.kb button.kuro { border-radius: 9px; padding: 4px 12px; background-color: rgba(242,233,236,0.07); }
+.kb button.kuro:hover { background-color: rgba(225,29,46,0.22); }
+.kb switch:checked { background-color: #E11D2E; }
+"""
+
+
+def hm(minutes):
+    h, m = divmod(int(minutes), 60)
+    return f"{h} h {m:02d} min" if h else f"{m} min"
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="os.bapirlo.Battery")
+
+    def do_activate(self):
+        if getattr(self, "win", None):
+            self.win.present()
+            return
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        prov = Gtk.CssProvider()
+        prov.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.win = Adw.ApplicationWindow(application=self, title="Kuro Battery", default_width=760, default_height=860)
+        self.win.add_css_class("kb")
+        view = Adw.ToolbarView()
+        hb = Adw.HeaderBar()
+        hb.add_css_class("flat")
+        view.add_top_bar(hb)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+        self.page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_start=22, margin_end=22, margin_bottom=22)
+        scroll.set_child(Adw.Clamp(maximum_size=820, child=self.page))
+        view.set_content(scroll)
+        self.win.set_content(view)
+
+        # hero
+        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        hero.add_css_class("hero")
+        hero.append(self.lbl("KURO BATTERY", "brand"))
+        self.big = self.lbl("…", "huge")
+        hero.append(self.big)
+        self.sub = self.lbl("", "sub", wrap=True)
+        hero.append(self.sub)
+        self.page.append(hero)
+
+        # chart
+        c = self.card("Last 24 hours")
+        self.chart = Gtk.DrawingArea(content_height=170, hexpand=True)
+        self.chart.set_draw_func(self.draw_chart)
+        c.append(self.chart)
+        self.chart_note = self.lbl("", "dim")
+        c.append(self.chart_note)
+
+        # drain by app
+        self.drain = self.card("What used the battery today")
+        self.drain_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.drain.append(self.drain_rows)
+        self.drain.append(self.lbl("An estimate: the extra power above your idle draw, shared by how much each app "
+                                   "used the processor. The screen, Wi-Fi and the graphics card count as system.", "dim", wrap=True))
+
+        # saver
+        s = self.card("Background saver")
+        s.append(self.lbl("On battery, an app you're not using that keeps a processor core busy for 3 minutes is "
+                          "gently slowed (30 % of a core). Nothing is closed; switch to it and it's at full speed again.",
+                          "dim", wrap=True))
+        self.saver = self.switch_row(s, "Slow down busy background apps", "saver")
+        self.warn = self.switch_row(s, "Warn me early (about an hour, then 25 min left)", "warn")
+        self.slowed_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        s.append(self.slowed_box)
+
+        self.refresh()
+        GLib.timeout_add_seconds(20, lambda: (self.refresh(), True)[1])
+        self.win.present()
+
+    # ---------------------------------------------------------------- pieces
+    def lbl(self, text, *css, wrap=False, **kw):
+        lb = Gtk.Label(label=text, xalign=0, wrap=wrap, **kw)
+        if wrap:
+            lb.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        for c in css:
+            lb.add_css_class(c)
+        return lb
+
+    def card(self, title):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.add_css_class("card")
+        box.append(self.lbl(title, "head"))
+        self.page.append(box)
+        return box
+
+    def switch_row(self, parent, text, key):
+        row = Gtk.Box(spacing=10)
+        row.append(self.lbl(text, hexpand=True))
+        sw = Gtk.Switch(active=bool(K.conf().get(key)), valign=Gtk.Align.CENTER)
+        sw.connect("state-set", lambda _s, on: (K.set_conf(**{key: on}), False)[1])
+        row.append(sw)
+        parent.append(row)
+        return sw
+
+    # ---------------------------------------------------------------- data
+    def refresh(self):
+        b = K.battery()
+        self.rows = K.samples(1)
+        if not b:
+            self.big.set_label("No battery")
+            return
+        fc = K.forecast(b, self.rows)
+        if fc.get("ac"):
+            self.big.set_label(f"{b['pct']}% · plugged in")
+            limit = b.get("limit") or 100
+            if fc.get("full_in"):
+                self.sub.set_label(f"Reaches your {limit}% charge limit in about {hm(fc['full_in'])}.")
+            elif b["pct"] >= limit - 1:
+                self.sub.set_label(f"Held at your {limit}% charge limit — that keeps the battery healthy.")
+            else:
+                self.sub.set_label("Charging.")
+        elif fc.get("minutes"):
+            self.big.set_label(f"{hm(fc['minutes'])} left")
+            by = time.strftime("%H:%M", time.localtime(fc["charge_by"]))
+            self.sub.set_label(f"{b['pct']}% at your pace of {fc['watts']} W · charge by {by} · right now {b['watts']:.1f} W")
+        else:
+            self.big.set_label(f"{b['pct']}%")
+            self.sub.set_label("Working out your pace… (a minute on battery)")
+
+        child = self.drain_rows.get_first_child()
+        while child:
+            nxt = child.get_next_sibling()
+            self.drain_rows.remove(child)
+            child = nxt
+        d = K.drain_by_app(self.rows)
+        if not d:
+            self.drain_rows.append(self.lbl("Not enough time on battery today yet.", "dim"))
+        for app, wh, share in d[:8]:
+            row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            top = Gtk.Box(spacing=8)
+            top.append(self.lbl("Screen, Wi-Fi & system" if app == "system" else K.name_of(app), hexpand=True,
+                                ellipsize=Pango.EllipsizeMode.END))
+            top.append(self.lbl(f"{share * 100:.0f}% · {wh:.1f} Wh", "num"))
+            row.append(top)
+            bar = Gtk.ProgressBar(fraction=min(1, share))
+            if app == "system":
+                bar.add_css_class("sys")
+            row.append(bar)
+            self.drain_rows.append(row)
+
+        child = self.slowed_box.get_first_child()
+        while child:
+            nxt = child.get_next_sibling()
+            self.slowed_box.remove(child)
+            child = nxt
+        for app, e in K.load_state().get("slowed", {}).items():
+            row = Gtk.Box(spacing=8)
+            mins = int((time.time() - e.get("since", time.time())) / 60)
+            row.append(self.lbl(f"⏸  {K.name_of(app)} — slowed {mins} min ago", hexpand=True))
+            bt = Gtk.Button(label="Let it run")
+            bt.add_css_class("kuro")
+            bt.connect("clicked", lambda _b, a=app: (K.let_run(a), self.refresh()))
+            row.append(bt)
+            self.slowed_box.append(row)
+        self.chart.queue_draw()
+
+    def draw_chart(self, _a, cr, w, h):
+        """The last 21 h on the left, now, and your pace projected 3 h ahead (dotted) on the right."""
+        rows = getattr(self, "rows", [])
+        now = time.time()
+        t0, span = now - 21 * 3600, 24 * 3600
+        pad_l, pad_b = 34, 18
+        cw, ch = w - pad_l - 6, h - pad_b - 6
+        X = lambda t: pad_l + cw * (t - t0) / span          # noqa: E731
+        Y = lambda p: 6 + ch * (1 - max(0, min(100, p)) / 100)  # noqa: E731
+        cr.set_line_width(1)
+        cr.select_font_face("Inter")
+        cr.set_font_size(9)
+        for pct in (0, 50, 100):
+            cr.set_source_rgba(0.95, 0.91, 0.93, 0.08)
+            cr.move_to(pad_l, Y(pct))
+            cr.line_to(pad_l + cw, Y(pct))
+            cr.stroke()
+            cr.set_source_rgba(0.95, 0.91, 0.93, 0.45)
+            cr.move_to(2, Y(pct) + 3)
+            cr.show_text(f"{pct}%")
+        # the future part, shaded, with a "now" line
+        cr.set_source_rgba(0.95, 0.91, 0.93, 0.035)
+        cr.rectangle(X(now), 6, pad_l + cw - X(now), ch)
+        cr.fill()
+        cr.set_source_rgba(0.95, 0.91, 0.93, 0.35)
+        cr.move_to(X(now), 6)
+        cr.line_to(X(now), 6 + ch)
+        cr.stroke()
+        for t, label in [(t0 + k * 6 * 3600, None) for k in range(4)] + [(now, "now")]:
+            cr.set_source_rgba(0.95, 0.91, 0.93, 0.45)
+            cr.move_to(X(t) - 12, h - 4)
+            cr.show_text(label or time.strftime("%H:%M", time.localtime(t)))
+        pts = [(X(s["t"]), Y(s["p"]), s.get("ac")) for s in rows if s["t"] >= t0]
+        if len(pts) < 2:
+            self.chart_note.set_label("The chart fills in as Battery Brain records (every 20 s).")
+        else:
+            self.chart_note.set_label("Red: on battery · grey: plugged in · dotted: where your pace is heading")
+            cr.move_to(pts[0][0], 6 + ch)
+            for x, y, _ac in pts:
+                cr.line_to(x, y)
+            cr.line_to(pts[-1][0], 6 + ch)
+            cr.close_path()
+            cr.set_source_rgba(0.88, 0.11, 0.18, 0.16)
+            cr.fill()
+            cr.set_line_width(2)
+            gap = cw * 300 / span                           # > 5 min without samples (asleep): no line across
+            for (x0, y0, ac), (x1, y1, _) in zip(pts, pts[1:]):
+                if x1 - x0 > gap:
+                    continue
+                cr.set_source_rgba(*((0.95, 0.91, 0.93, 0.55) if ac else (0.88, 0.11, 0.18, 1)))
+                cr.move_to(x0, y0)
+                cr.line_to(x1, y1)
+                cr.stroke()
+        b = K.battery()
+        fc = K.forecast(b, rows) if b else {}
+        if b and fc.get("watts") and not fc.get("ac") and b.get("wh_full"):
+            per_h = 100 * fc["watts"] / b["wh_full"]           # % per hour at your pace
+            t_end = min(now + 3 * 3600, now + b["pct"] / per_h * 3600)
+            cr.set_dash([4, 4])
+            cr.set_line_width(2)
+            cr.set_source_rgba(1, 0.27, 0.33, 0.75)
+            cr.move_to(X(now), Y(b["pct"]))
+            cr.line_to(X(t_end), Y(b["pct"] - per_h * (t_end - now) / 3600))
+            cr.stroke()
+            cr.set_dash([])
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv[:1]))

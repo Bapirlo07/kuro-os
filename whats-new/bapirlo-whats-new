@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kuro OS — What's New (rounds 22 + 23).
+"""Kuro OS — What's New (rounds 22 – 33).
 
   bapirlo-whats-new          open it
   bapirlo-whats-new --once   what the login autostart runs: opens only if you haven't seen this round yet
@@ -16,7 +16,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
-ROUND = "round25"
+ROUND = "round33"
 APP_ID = "os.bapirlo.WhatsNew"
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 BIN = os.path.join(ROOT, "bin")
@@ -111,6 +111,98 @@ SENSE = "bapirlo-sense"
 
 def sense(*args):
     return lambda: launch([b(SENSE), *args])
+
+
+def app(name, *args):
+    return lambda: launch([os.path.join(ROOT, "apps", name, "kuro-" + name), *args])
+
+
+def features33(self):
+    return [
+        ("1", "Kuro Spaces",
+         "Save a setup — \"Uni\", \"Work\", \"Gaming\": which apps are open, where every window sits and on which "
+         "workspace. Opening a Space puts it all back (and starts apps that aren't running); windows that don't "
+         "belong are tucked away, never closed.",
+         [("Super", "+", "Alt", "+", "Space"), " Spaces menu · the chip in the top bar · 4-finger swipe ← → switches"],
+         [], None, "Leave a Space from its menu and every tucked-away window comes back."),
+        ("2", "Touchpad gestures",
+         "GNOME keeps 3-finger swipes for workspaces and the overview. Kuro adds 4-finger swipes ← → (switch Space), "
+         "↓ (show the desktop) and ↑ (windows back), a 3-finger pinch for the app grid, spread for the desktop, and "
+         "resting four fingers for Kuro Turbo.",
+         ["Every gesture can be changed: touch-4-left / -right / -up / -down, touch-pinch-in / -out, touch-hold-4"],
+         [], None, None),
+        ("3", "Kuro Switcher",
+         "Super+Tab shows your actual windows as big live previews: the desktop dims, the row glides up, and the "
+         "window you're on lifts with a crimson glow.",
+         [("Super", "+", "Tab"), " · keep Super held, Tab / ← → to move · W closes the selected window · let go to switch"],
+         [], None, "Alt+Tab can use it too: switcher-alt-tab true."),
+        ("4", "Battery Brain",
+         "How long you really have left at your pace (not the jumpy estimate), when to charge, which apps drained it "
+         "today, and an early warning about an hour before it runs out. Busy apps you're not using get gently slowed "
+         "on battery — never closed — and are at full speed the moment you switch to them.",
+         ["Kuro Battery in the app grid · kuro battery in a terminal"],
+         [("Open Kuro Battery", app("battery"), True)], None, None),
+    ]
+
+
+def features32(self):
+    return [
+        ("1", "Kuro Turbo — F7",
+         "One key for full power: the fans and clocks go to Turbo (even on battery), notifications wait, and the "
+         "Kuro effects and the live wallpaper pause so games and heavy work get everything. F7 again puts it all "
+         "back exactly as it was.",
+         [("F7",), " on its own (no Fn) · a bubble says Turbo / Turbo off"],
+         [("Turbo now", lambda: launch([b("kuro-turbo"), "toggle"]), True)], None,
+         "F7 no longer opens Settings. Turbo ends by itself when you log out."),
+        ("2", "Smoothness meter",
+         "A small dot in the top bar: green = smooth, amber = a few hitches, red = stuttering, with the live frame "
+         "rate while something moves. Click it to see the last hitches and what most likely caused each one.",
+         ["Click the dot · \"Hide the meter\" at the bottom of its menu"],
+         [], None, None),
+        ("3", "Quick Look",
+         "In Files, click a file once and press Space: photos, videos, music, PDFs, code, folders and archives "
+         "open in a dark preview instantly, with nothing to launch.",
+         [("Space",), " preview · ", ("←", ), " ", ("→", ), " next file · ", ("Enter", ), " open · ",
+          ("Esc", ), " close · ", ("F2", ), " rename · ", ("Delete", ), " wastebasket"],
+         [], None, None),
+        ("4", "Smoother everywhere",
+         "The desktop used to pause for a split second every 10 seconds. Twelve unused extensions are off, two "
+         "background checkers stopped poking the shell 50 times a minute, and the Smooth Guard no longer pauses "
+         "your live wallpaper by mistake. Apps also stay readable if light mode gets switched on.",
+         ["Nothing to do — it's just faster"],
+         [], None, "Turned off: Physics, Zoom Canvas, Game, Lens, Throw-to-phone, Air gestures, Logo/Places/Drive "
+         "menus, Coverflow Alt-Tab, drop-down terminal, Emoji Copy. Turn any back on in the Extensions app."),
+    ]
+
+
+def features31(self):
+    return [
+        ("1", "Window Tabs",
+         "Stack windows like browser tabs. Drag a window by its title bar onto the top edge of another one, hold "
+         "for a moment until the red frame shows, and let go: both share one frame with a tab strip on top. "
+         "Click a tab to switch, drag a tab off to pull it out again.",
+         [("Super", "+", "Alt", "+", "J"), " join / pull out · ", ("Super", "+", "Alt", "+", "]"), " / ",
+          ("[", ), " next / previous tab"],
+         [], None, "Tabs are forgotten when you log out (the hidden ones come back minimised)."),
+        ("2", "Kuro Recall",
+         "A private timeline of what you had open: app and window title, nothing else — no screenshots, no "
+         "keystrokes. Search it from Kuro Search with any words from a title, or \"recall tuesday\", "
+         "\"recall yesterday 3pm\".",
+         [("Super", "+", "Alt", "+", "H"), " opens the timeline · kept 30 days · private windows are skipped"],
+         [("Open Recall", app("recall"), True)], None,
+         "Stored only in ~/.local/share/bapirlo/recall on this laptop. Pauses while the screen is locked."),
+        ("3", "Pin picture-in-picture",
+         "Chrome's picture-in-picture video now stays on top of everything by itself, even over full-screen "
+         "apps. Any other window can be pinned on top too.",
+         [("Super", "+", "Alt", "+", "K"), " pin / unpin the focused window"],
+         [], None, None),
+        ("4", "Kuro Focus",
+         "The focus timer is now its own app. While a focus block runs, other apps are blocked (Lectern and Chrome "
+         "stay allowed — pick more in Blocked apps), and your iPhone can follow along through a Shortcuts "
+         "automation.",
+         ["Focus Lock switch, blocked apps and the iPhone setup are all inside the app"],
+         [("Open Kuro Focus", app("focus"), True)], None, None),
+    ]
 
 
 def features25(self):
@@ -326,16 +418,25 @@ class WhatsNew(Adw.Application):
 
         hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         hero.add_css_class("hero")
-        hero.append(self.label("KURO OS · ROUND 25 · KURO SENSE", "brand"))
+        hero.append(self.label("KURO OS · ROUNDS 32 + 33", "brand"))
         hero.append(self.label("What's new", "title"))
-        hero.append(self.label("Kuro now sees, hears and feels: head-tracked 3D, liquid glass, music that moves the "
-                               "desktop and offline voice. The camera parts are off until you switch them on.",
+        hero.append(self.label("A smoother desktop, a Turbo key, Quick Look, saved Spaces for your setups, touchpad "
+                               "gestures and a battery that tells you the truth.",
                                "sub", wrap=True))
         page.append(hero)
 
         self.switches = {}
         self._syncing = False
-        page.append(self.label("SENSE · ROUND 25", "brand", margin_top=6))
+        page.append(self.label("SPACES & BATTERY · ROUND 33", "brand", margin_top=6))
+        for num, title, what, how, buttons, service, note in features33(self):
+            page.append(self.card(num, title, what, how, buttons, service, note))
+        page.append(self.label("SMOOTH & CRISP · ROUND 32", "brand", margin_top=14))
+        for num, title, what, how, buttons, service, note in features32(self):
+            page.append(self.card(num, title, what, how, buttons, service, note))
+        page.append(self.label("WINDOWS · ROUNDS 30 + 31", "brand", margin_top=14))
+        for num, title, what, how, buttons, service, note in features31(self):
+            page.append(self.card(num, title, what, how, buttons, service, note))
+        page.append(self.label("SENSE · ROUND 25", "brand", margin_top=14))
         for num, title, what, how, buttons, service, note in features25(self):
             page.append(self.card(num, title, what, how, buttons, service, note))
         page.append(self.label("COSMOS · ROUND 22", "brand", margin_top=14))

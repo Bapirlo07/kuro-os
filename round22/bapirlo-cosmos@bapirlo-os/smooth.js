@@ -38,8 +38,10 @@ export class SmoothGuard {
         } catch (e) {
             // first run today
         }
-        this._settings.connectObject('changed::smooth-guard', () => this._sync(), this);
+        this._settings.connectObject('changed::smooth-guard', () => this._sync(),
+            'changed::turbo', () => this._turbo(), this);
         this._sync();
+        this._turbo();          // Turbo still on after a lock/unlock re-enable
     }
 
     get lite() {
@@ -63,10 +65,13 @@ export class SmoothGuard {
         this._winStart = GLib.get_monotonic_time();
         this._graceUntil = this._winStart + GRACE_US;
         this._frameStart = 0;
+        // one frame = before-update → after-update of the SAME update. (It used to keep the first
+        // before-update until something painted, so an update with nothing to draw made the next real frame
+        // look hundreds of ms long → false Lite flips that paused/resumed the live wallpaper for nothing.)
         this._beforeId = global.stage.connect('before-update', () => {
-            this._frameStart ||= GLib.get_monotonic_time();
+            this._frameStart = GLib.get_monotonic_time();
         });
-        this._afterId = global.stage.connect_after('after-paint', () => {
+        this._afterId = global.stage.connect_after('after-update', () => {
             if (this._frameStart) {
                 this._frames.push((GLib.get_monotonic_time() - this._frameStart) / 1000);
                 this._frameStart = 0;
@@ -153,7 +158,10 @@ export class SmoothGuard {
             this._manualUntil = 0;
             this._setLite(false, '');
         }
-        if (this._batteryLow) {
+        if (this._settings.get_boolean('turbo')) {
+            if (!this._lite || this._reason !== 'turbo')
+                this._setLite(true, 'turbo');
+        } else if (this._batteryLow) {
             if (!this._lite || this._reason !== 'battery')
                 this._setLite(true, 'battery');
         } else if (heavy || choking) {
@@ -168,6 +176,14 @@ export class SmoothGuard {
         this._write();
     }
 
+    // Kuro Turbo (F7) holds Lite for as long as it's on, even with the guard switched off
+    _turbo() {
+        if (this._settings.get_boolean('turbo'))
+            this._setLite(true, 'turbo');
+        else if (this._reason === 'turbo')
+            this._setLite(false, '');
+    }
+
     // `bapirlo-cosmos smooth test` — show what Lite looks like for a few seconds
     test(seconds = 8) {
         this._manualUntil = GLib.get_monotonic_time() + Math.max(2, Math.min(60, seconds)) * 1e6;
@@ -180,7 +196,7 @@ export class SmoothGuard {
         const was = this._lite;
         this._lite = on;
         this._reason = reason;
-        if (on && !was && reason !== 'test')
+        if (on && !was && reason !== 'test' && reason !== 'turbo')
             this._stats.episodes++;
         globalThis.kuroLite = on;
         this._parts.breathe?.pause?.(on);

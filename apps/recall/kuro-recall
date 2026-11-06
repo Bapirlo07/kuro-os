@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""Kuro OS — Kuro Recall: your private timeline of what you had open (GTK4 + libadwaita).
+
+  kuro-recall                              today
+  kuro-recall --day 2026-11-02             a day
+  kuro-recall --at 1793816857              the day of that moment, that stretch highlighted
+  kuro-recall --search "lab report"        search every kept day
+The Kuro Windows extension records it (on this PC only); this window only reads it — except Forget,
+which deletes. Click a window to open its app again, a file to open the file.
+"""
+import argparse
+import datetime as dt
+import os
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Graphene", "1.0")
+from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gtk, Pango  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+import kuro_recall as R  # noqa: E402
+
+APP_ID = "os.bapirlo.Recall"
+BAR_COLOURS = 6       # .bar0 … .bar5 in CSS
+
+CSS = """
+window.kuro-recall { background-color: #0E0A0D; color: #F2E9EC; }
+.brand { font-family: Bangers; font-size: 22pt; letter-spacing: 2px; color: #FF4655; text-shadow: 3px 3px 0 #7A0F1A; }
+.day-title { font-family: Bangers; font-size: 17pt; letter-spacing: 1.5px; color: #F2E9EC; }
+.heading { font-family: Bangers; font-size: 14pt; letter-spacing: 1.5px; color: #FF4655; }
+.card { background-color: rgba(22,16,21,0.94); border: 1px solid rgba(225,29,46,0.22); border-radius: 16px; padding: 16px; }
+list.boxed-list { background-color: rgba(22,16,21,0.94); border: 1px solid rgba(225,29,46,0.22); border-radius: 16px; }
+list.boxed-list > row { background-color: transparent; }
+list.boxed-list > row:hover { background-color: rgba(225,29,46,0.08); }
+list.boxed-list > row.hit { background-color: rgba(225,29,46,0.22); }
+.hour { font-family: "JetBrains Mono", monospace; font-size: 9pt; font-weight: 800; color: #8E7680; margin: 10px 4px 2px 4px; }
+.time { font-family: "JetBrains Mono", monospace; font-size: 9pt; color: #CAB5BF; }
+.dim { color: #8E7680; }
+.big { font-size: 26pt; font-weight: 800; }
+.bar-track { background-color: rgba(242,233,236,0.06); border-radius: 99px; min-height: 8px; }
+.bar { border-radius: 99px; min-height: 8px; }
+.bar0 { background-color: #E11D2E; }
+.bar1 { background-color: #FF4655; }
+.bar2 { background-color: #F08AA4; }
+.bar3 { background-color: #B5485A; }
+.bar4 { background-color: #8E7680; }
+.bar5 { background-color: #5E4A53; }
+.paused { color: #F08AA4; font-weight: 700; }
+button.kuro { border-radius: 10px; background-color: rgba(242,233,236,0.07); font-weight: 600; }
+button.kuro:hover { background-color: rgba(225,29,46,0.22); }
+"""
+
+
+def hm(t):
+    return dt.datetime.fromtimestamp(t).strftime("%H:%M")
+
+
+def gset(*args):
+    """Read/write the extension's settings (its schema lives next to the extension)."""
+    try:
+        src = Gio.SettingsSchemaSource.new_from_directory(R.SCHEMA_DIR, Gio.SettingsSchemaSource.get_default(), False)
+        schema = src.lookup(R.SCHEMA, False)
+        return Gio.Settings.new_full(schema, None, None) if schema else None
+    except GLib.Error:
+        return None
+
+
+try:
+    gi.require_version("GioUnix", "2.0")
+    from gi.repository import GioUnix  # noqa: E402
+    _DesktopAppInfo = GioUnix.DesktopAppInfo
+except (ValueError, ImportError):
+    _DesktopAppInfo = Gio.DesktopAppInfo
+
+
+def app_info(app_id):
+    try:
+        return _DesktopAppInfo.new(app_id)
+    except (TypeError, GLib.Error):
+        return None
+
+
+def icon_for(app_id):
+    info = app_info(app_id)
+    img = Gtk.Image.new_from_gicon(info.get_icon()) if info and info.get_icon() else \
+        Gtk.Image.new_from_icon_name("application-x-executable-symbolic")
+    img.set_pixel_size(28)
+    return img
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app, opts):
+        super().__init__(application=app, title="Kuro Recall", default_width=760, default_height=860)
+        self.add_css_class("kuro-recall")
+        self.settings = gset()
+        self.day = dt.date.today()
+        self.hit_time = None
+
+        tb = Adw.ToolbarView()
+        head = Adw.HeaderBar()
+        self.prev = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Day before")
+        self.next = Gtk.Button(icon_name="go-next-symbolic", tooltip_text="Day after")
+        today = Gtk.Button(label="Today", css_classes=["kuro"])
+        self.prev.connect("clicked", lambda *_: self.show_day(self.day - dt.timedelta(days=1)))
+        self.next.connect("clicked", lambda *_: self.show_day(self.day + dt.timedelta(days=1)))
+        today.connect("clicked", lambda *_: self.show_day(dt.date.today()))
+        for w in (self.prev, self.next, today):
+            head.pack_start(w)
+        self.search = Gtk.SearchEntry(placeholder_text="Search every day…", width_chars=24)
+        self.search.connect("search-changed", self.on_search)
+        self.search.connect("stop-search", lambda *_: (self.search.set_text(""), self.show_day(self.day)))
+        head.set_title_widget(self.search)
+
+        menu = Gio.Menu()
+        menu.append("Pause recording", "win.pause")
+        menu.append("Forget this day", "win.forget-day")
+        menu.append("Forget everything", "win.forget-all")
+        head.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu))
+        paused = bool(self.settings and self.settings.get_boolean("recall-paused"))
+        act = Gio.SimpleAction.new_stateful("pause", None, GLib.Variant.new_boolean(paused))
+        act.connect("change-state", self.on_pause)
+        self.add_action(act)
+        for name, fn in (("forget-day", lambda *_: self.forget(False)), ("forget-all", lambda *_: self.forget(True))):
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", fn)
+            self.add_action(a)
+        tb.add_top_bar(head)
+
+        self.scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        clamp = Adw.Clamp(maximum_size=720, margin_top=12, margin_bottom=24, margin_start=16, margin_end=16)
+        self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        clamp.set_child(self.body)
+        self.scroll.set_child(clamp)
+        tb.set_content(self.scroll)
+        self.set_content(tb)
+
+        key = Gtk.EventControllerKey()
+        key.connect("key-pressed", self.on_key)
+        self.add_controller(key)
+
+        if opts.search:
+            self.search.set_text(opts.search)
+        if opts.at:
+            self.hit_time = opts.at
+            self.day = dt.date.fromtimestamp(opts.at)
+        elif opts.day:
+            try:
+                self.day = dt.date.fromisoformat(opts.day)
+            except ValueError:
+                pass
+        if not opts.search or opts.at:
+            self.show_day(self.day)
+
+    # ---- helpers -------------------------------------------------------------------------------
+    def clear(self):
+        while (c := self.body.get_first_child()):
+            self.body.remove(c)
+
+    def label(self, text, *classes, **kw):
+        kw.setdefault("xalign", 0)
+        return Gtk.Label(label=text, wrap=kw.pop("wrap", False), css_classes=list(classes), **kw)
+
+    def row(self, icon, title, sub, on_click=None, hit=False):
+        r = Adw.ActionRow(title=GLib.markup_escape_text(title or "(no title)"), subtitle=GLib.markup_escape_text(sub),
+                          activatable=on_click is not None, title_lines=1)
+        r.add_prefix(icon)
+        if on_click:
+            r.connect("activated", lambda *_: on_click())
+        if hit:
+            r.add_css_class("hit")
+        return r
+
+    def status(self):
+        if not os.path.isdir(R.SCHEMA_DIR):
+            return "The Kuro Windows extension isn't installed — nothing is being recorded."
+        if self.settings and not self.settings.get_boolean("recall-enabled"):
+            return "Recall is off (recall-enabled)."
+        if self.settings and self.settings.get_boolean("recall-paused"):
+            return "Paused — nothing new is recorded (menu → Pause recording)."
+        return None
+
+    # ---- a day -----------------------------------------------------------------------------------
+    def show_day(self, day):
+        self.day = day
+        self.next.set_sensitive(day < dt.date.today())
+        self.clear()
+        rows = R.merge(R.load(day))
+        top, tot = R.totals(rows)
+
+        hdr = Gtk.Box(spacing=12)
+        hdr.append(self.label(R.nice_day(day), "day-title"))
+        hdr.append(self.label(day.strftime("%A %d %B %Y"), "dim", valign=Gtk.Align.END, hexpand=True))
+        self.body.append(hdr)
+        if (s := self.status()):
+            self.body.append(self.label(s, "paused", wrap=True))
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, css_classes=["card"])
+        line = Gtk.Box(spacing=10)
+        line.append(self.label(R.nice_secs(tot) if tot else "Nothing recorded", "big"))
+        if tot:
+            line.append(self.label(f"active on {len(top)} app{'s' if len(top) != 1 else ''}", "dim", valign=Gtk.Align.END))
+        card.append(line)
+        for i, (name, secs) in enumerate(top[:6]):
+            g = Gtk.Grid(column_spacing=12)
+            g.attach(self.label(name, width_chars=18, max_width_chars=18, ellipsize=Pango.EllipsizeMode.END), 0, 0, 1, 1)
+            track = Gtk.Box(css_classes=["bar-track"], hexpand=True, valign=Gtk.Align.CENTER)
+            bar = Gtk.Box(css_classes=["bar", f"bar{i % BAR_COLOURS}"], valign=Gtk.Align.CENTER)
+            bar.set_size_request(max(8, int(420 * secs / top[0][1])), 8)
+            track.append(bar)
+            g.attach(track, 1, 0, 1, 1)
+            g.attach(self.label(R.nice_secs(secs), "time", width_chars=10, xalign=1), 2, 0, 1, 1)
+            card.append(g)
+        self.body.append(card)
+
+        files = R.recent_files(day)
+        if files:
+            self.body.append(self.label("Files you opened", "heading"))
+            lst = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+            for t, path, mime in reversed(files[-12:]):
+                gicon = Gio.content_type_get_icon(mime) if mime else Gio.ThemedIcon.new("text-x-generic")
+                img = Gtk.Image.new_from_gicon(gicon)
+                img.set_pixel_size(28)
+                gone = not os.path.exists(path)
+                lst.append(self.row(img, os.path.basename(path),
+                                    f"{hm(t)} · {os.path.dirname(path).replace(os.path.expanduser('~'), '~')}" + (" · gone" if gone else ""),
+                                    None if gone else (lambda p=path: self.open_file(p))))
+            self.body.append(lst)
+
+        rows = [r for r in rows if r["secs"] >= 15]
+        if rows:
+            self.body.append(self.label("Timeline", "heading"))
+            lst = None
+            hour = None
+            target = None
+            for r in rows:
+                h = dt.datetime.fromtimestamp(r["s"]).hour
+                if h != hour:
+                    hour = h
+                    self.body.append(self.label(f"{h:02d}:00", "hour"))
+                    lst = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+                    self.body.append(lst)
+                hit = self.hit_time is not None and r["s"] - 30 <= self.hit_time <= r["e"] + 30
+                w = self.row(icon_for(r["app"]), r.get("t") or r.get("n"),
+                             f"{r.get('n', '')} · {hm(r['s'])}–{hm(r['e'])} · {R.nice_secs(r['secs'])}",
+                             lambda a=r["app"]: self.launch(a), hit)
+                lst.append(w)
+                if hit and target is None:
+                    target = w
+            if target:
+                GLib.timeout_add(250, lambda: (self.scroll_to(target), False)[1])
+        self.hit_time = None
+
+    def scroll_to(self, widget):
+        ok, pt = widget.compute_point(self.body, Graphene.Point())
+        if ok:
+            adj = self.scroll.get_vadjustment()
+            adj.set_value(max(0, pt.y - adj.get_page_size() / 3))
+
+    # ---- search ----------------------------------------------------------------------------------
+    def on_search(self, entry):
+        text = entry.get_text().strip()
+        if not text:
+            self.show_day(self.day)
+            return
+        self.clear()
+        self.body.append(self.label(f"“{text}”", "day-title"))
+        hits = R.search(text.split(), limit=60)
+        if not hits:
+            self.body.append(self.label("No window with that in its title in the kept days.", "dim"))
+            return
+        lst = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+        for h in hits:
+            d = dt.date.fromtimestamp(h["last"])
+            lst.append(self.row(icon_for(h["app"]), h.get("t") or h.get("n"),
+                                f"{h.get('n', '')} · {R.nice_day(d)} {hm(h['last'])} · {R.nice_secs(h['secs'])} in all",
+                                lambda t=h["last"] - 1: self.jump(t)))
+        self.body.append(lst)
+
+    def jump(self, t):
+        self.hit_time = t
+        self.day = dt.date.fromtimestamp(t)
+        self.search.set_text("")          # search-changed → show_day(self.day) with the stretch highlighted
+
+    # ---- actions ---------------------------------------------------------------------------------
+    def launch(self, app_id):
+        info = app_info(app_id)
+        if info:
+            try:
+                info.launch([], self.get_display().get_app_launch_context())
+            except GLib.Error as e:
+                self.toast(str(e))
+
+    def open_file(self, path):
+        Gtk.FileLauncher.new(Gio.File.new_for_path(path)).launch(self, None, None)
+
+    def on_pause(self, action, value):
+        if not self.settings:
+            self.toast("Kuro Windows isn't installed")
+            return
+        self.settings.set_boolean("recall-paused", value.get_boolean())
+        action.set_state(value)
+        self.show_day(self.day)
+
+    def forget(self, everything):
+        what = "everything Recall has kept" if everything else f"{R.nice_day(self.day).lower()} ({self.day.isoformat()})"
+        dlg = Adw.AlertDialog(heading="Forget?", body=f"This deletes {what}. It can't be undone.")
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("forget", "Forget")
+        dlg.set_response_appearance("forget", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def done(d, res):
+            if d.choose_finish(res) == "forget":
+                R.forget(None if everything else self.day)
+                self.show_day(self.day)
+        dlg.choose(self, None, done)
+
+    def toast(self, text):
+        print(text, file=sys.stderr)
+
+    def on_key(self, _c, keyval, _code, state):
+        if state & Gdk.ModifierType.CONTROL_MASK and keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            self.search.grab_focus()
+            return True
+        if keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        if not self.search.has_focus():
+            if keyval == Gdk.KEY_Left:
+                self.show_day(self.day - dt.timedelta(days=1))
+                return True
+            if keyval == Gdk.KEY_Right and self.day < dt.date.today():
+                self.show_day(self.day + dt.timedelta(days=1))
+                return True
+        return False
+
+
+class App(Adw.Application):
+    def __init__(self, opts):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.opts = opts
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        prov = Gtk.CssProvider()
+        prov.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def do_activate(self):
+        Window(self, self.opts).present()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Kuro Recall timeline")
+    ap.add_argument("--day")
+    ap.add_argument("--at", type=float)
+    ap.add_argument("--search")
+    opts = ap.parse_args()
+    return App(opts).run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

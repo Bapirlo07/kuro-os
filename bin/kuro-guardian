@@ -203,15 +203,22 @@ def shell_crashes(since):
 
 def ext_states():
     """{uuid: STATE} for the enabled extensions, from the running shell."""
+    # ONE ListExtensions call straight to the shell. (It used to run `gnome-extensions info` once per
+    # extension — 49 processes a minute, each answered on the shell's main thread: a visible hitch.)
+    try:
+        import gi
+        from gi.repository import Gio
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        exts = bus.call_sync("org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell.Extensions",
+                             "ListExtensions", None, None, Gio.DBusCallFlags.NONE, 10000, None).unpack()[0]
+    except Exception:
+        return {}                       # the query itself failed (shell busy / timed out) — unknown, not a problem
+    names = {1: "ACTIVE", 2: "INACTIVE", 3: "ERROR", 4: "OUT_OF_DATE", 5: "DOWNLOADING", 6: "INITIALIZED",
+             7: "DEACTIVATING", 8: "ACTIVATING"}
     out = {}
     for uuid in gget("enabled-extensions"):
-        rc, info, _ = run("gnome-extensions", "info", uuid, timeout=10)
-        m = re.search(r"State:\s*(\S+)", info)
-        if m:
-            out[uuid] = m.group(1)
-        elif rc == 0 and not info:
-            out[uuid] = "MISSING"       # really not installed
-        # else: the query itself failed (shell busy / timed out) — unknown, not a problem
+        info = exts.get(uuid)
+        out[uuid] = "MISSING" if info is None else names.get(int(info.get("state", 0)), "UNKNOWN")
     return out
 
 

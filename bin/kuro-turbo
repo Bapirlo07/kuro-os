@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Kuro Turbo — F7 (on its own, no Fn) puts the laptop in full-power mode for gaming or heavy work; F7 again
+# puts everything back.
+#   kuro-turbo [toggle]   what F7 runs
+#   kuro-turbo on|off     explicit
+#   kuro-turbo status     on / off
+#   kuro-turbo reset      at login: a Turbo left "on" by a logout is cleared (modes don't survive a logout)
+# Turbo = performance power profile held (MSI Turbo fans/clocks, even on battery) + notification banners held
+# + Kuro effects and the live video wallpaper paused (Smooth Guard Lite). Everything goes back exactly as it was.
+# The MSI Pulse F7 key can send both F7 and XF86Tools for one press, so presses closer than 0.7 s count once.
+set -uo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+MODE=$HERE/bapirlo-mode
+STATE=${XDG_STATE_HOME:-$HOME/.local/state}/bapirlo
+LAST=$STATE/turbo-last
+mkdir -p "$STATE"
+
+held() {   # power-profiles-daemon still has Turbo's hold (setting a profile by hand cancels every hold)
+  gdbus call --system -d net.hadess.PowerProfiles -o /net/hadess/PowerProfiles \
+    -m org.freedesktop.DBus.Properties.Get net.hadess.PowerProfiles ActiveProfileHolds 2>/dev/null | grep -q "Kuro Turbo"
+}
+on() {
+  systemctl --user -q is-active bapirlo-turbo-mode.service || return 1
+  held && return 0
+  "$MODE" turbo off >/dev/null 2>&1    # the hold was cancelled elsewhere: tidy up, Turbo is off
+  return 1
+}
+
+osd() {   # osd ICON LABEL
+  gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.gnome.Shell.ShowOSD \
+    "{'icon': <'$1'>, 'label': <'$2'>}" >/dev/null 2>&1 || notify-send -a "Kuro Turbo" -i "$1" "$2"
+}
+
+case ${1:-toggle} in
+  toggle)
+    now=$(date +%s%3N)
+    prev=$(cat "$LAST" 2>/dev/null || echo 0)
+    echo "$now" > "$LAST"
+    (( now - prev < 700 )) && exit 0
+    if on; then "$MODE" turbo off; osd power-profile-balanced-symbolic "Turbo off"
+    else "$MODE" turbo on; osd power-profile-performance-symbolic "Turbo"; fi ;;
+  on)  "$MODE" turbo on;  osd power-profile-performance-symbolic "Turbo" ;;
+  off) "$MODE" turbo off; osd power-profile-balanced-symbolic "Turbo off" ;;
+  status) on && echo on || echo off ;;
+  reset) on || "$MODE" turbo off >/dev/null 2>&1 ;;
+  *) sed -n 2,10p "$0"; exit 1 ;;
+esac

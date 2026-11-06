@@ -35,7 +35,7 @@ EXT_DIRS = [os.path.join(os.environ.get("XDG_DATA_HOME", HOME + "/.local/share")
 # extensions that are expected to be off (no build for this GNOME yet) — reported as info only
 KNOWN_OFF = {"tilingshell@ferrarodomenico.com"}
 USER_UNITS = ["bapirlo-lockd.service", "bapirlo-autotheme.service", "bapirlo-vault-guard.service",
-              "bapirlo-daycycle.timer", "bapirlo-tidy.timer", "bapirlo-doctor.path", "bapirlo-spicetify.path",
+              "bapirlo-daycycle.timer", "bapirlo-tidy.timer", "bapirlo-tidy-watch.path", "bapirlo-doctor.path", "bapirlo-spicetify.path",
               "bapirlo-diskwatch.timer"]
 SYSTEM_UNITS = ["bapirlo-perfd.service", "bapirlo-cleanup.timer", "cronie.service"]
 sys.path.insert(0, os.path.join(OS_DIR, "lib"))
@@ -73,10 +73,27 @@ def ext_meta(uuid):
     return None, False
 
 
+_EXT_STATES = None
+
+
 def ext_state(uuid):
-    _, out = run("gnome-extensions", "info", uuid)
-    m = re.search(r"State:\s*(.+)", out)
-    return m.group(1).strip() if m else "UNKNOWN"
+    """One ListExtensions call for all of them (a `gnome-extensions info` per extension was 49 processes, each
+    answered on the shell's main thread)."""
+    global _EXT_STATES
+    if _EXT_STATES is None:
+        _EXT_STATES = {}
+        try:
+            import gi
+            from gi.repository import Gio
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+            exts = bus.call_sync("org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell.Extensions", "ListExtensions",
+                                 None, None, Gio.DBusCallFlags.NONE, 10000, None).unpack()[0]
+            names = {1: "ACTIVE", 2: "INACTIVE", 3: "ERROR", 4: "OUT OF DATE", 5: "DOWNLOADING", 6: "INITIALIZED",
+                     7: "DEACTIVATING", 8: "ACTIVATING"}
+            _EXT_STATES = {u: names.get(int(i.get("state", 0)), "UNKNOWN") for u, i in exts.items()}
+        except Exception:
+            pass
+    return _EXT_STATES.get(uuid, "UNKNOWN")
 
 
 def check_extensions(major, rep):

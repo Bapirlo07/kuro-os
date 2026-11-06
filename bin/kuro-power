@@ -6,6 +6,9 @@
   kuro power undo APP_ID     take that override away
   kuro power ignore APP_ID   never warn about this app again
   kuro-power daemon          the watcher (kuro-power.service)
+  kuro battery               Battery Brain: time left at your pace, charge-by time, today's drain by app
+  kuro battery let-run APP   lift a background-saver cap now (until you next unplug)
+  kuro battery saver on|off  the background saver · kuro battery warn on|off  the early warnings
 
 The watcher (every 20 s, almost no CPU):
   · the RTX 4060 should sleep unless a game / heavy app needs it. Awake > 90 s on battery → it finds the apps
@@ -23,6 +26,9 @@ import subprocess
 import sys
 import threading
 import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import kuro_battery  # noqa: E402  (round 33 Battery Brain)
 
 HOME = os.path.expanduser("~")
 STATE = os.path.join(HOME, ".local/state/bapirlo/power.json")
@@ -235,7 +241,12 @@ def daemon():
     awake_since = None
     told_gpu, told_cpu = set(), set()
     hist = []                                 # [(t, {app: cpu_s})]
+    brain = kuro_battery.Brain(notify)
     while True:
+        try:
+            brain.tick()                      # Battery Brain: sample, warn, background saver
+        except Exception as e:                # never let it take the GPU watcher down
+            print(f"battery brain: {e!r}", flush=True)
         st = load()
         ignore = set(st.get("ignore", []))
         now = time.monotonic()
@@ -272,6 +283,8 @@ def daemon():
                 t0, a0 = hist[0]
                 for app, secs in hist[-1][1].items():
                     use = (secs - a0.get(app, secs)) / (now - t0)
+                    if kuro_battery.conf().get("saver"):
+                        break                 # Battery Brain's background saver handles busy apps now
                     if use > CPU_LIMIT and app not in told_cpu and app not in ignore and not NEVER.search(app):
                         told_cpu.add(app)
                         name = desktop_name(app)
@@ -320,6 +333,19 @@ def main():
         daemon()
     elif cmd == "report":
         report()
+    elif cmd == "battery":
+        sub = a[1:] or ["summary"]
+        if sub[0] == "summary":
+            print(kuro_battery.summary())
+        elif sub[0] == "let-run" and len(sub) > 1:
+            kuro_battery.let_run(sub[1])
+            print(f"{sub[1]} runs at full speed until you next unplug")
+        elif sub[0] in ("saver", "warn") and len(sub) > 1 and sub[1] in ("on", "off"):
+            kuro_battery.set_conf(**{sub[0]: sub[1] == "on"})
+            print(f"{sub[0]} {sub[1]}")
+        else:
+            print(__doc__)
+            return 2
     elif cmd == "intel" and len(a) > 1:
         ok, msg = intel(a[1])
         print(msg)

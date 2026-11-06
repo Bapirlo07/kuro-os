@@ -5,10 +5,12 @@
 #                                       + Do Not Disturb + instant-replay buffer running
 #   bapirlo-mode quiet  on|off|toggle   Power-saver profile held (MSI Eco + silent fans)
 #                                       + no event sounds
+#   bapirlo-mode turbo  on|off|toggle   Kuro Turbo (F7): performance profile held + Do Not Disturb +
+#                                       desktop effects & live wallpaper paused (no replay recorder)
 #   bapirlo-mode dnd    on|off|toggle   notification banners off / on
 #   bapirlo-mode status                 {"gaming": …, "quiet": …, "dnd": …}
 #
-# Gaming and quiet exclude each other. Each mode is a small user unit holding a
+# Gaming, turbo and quiet exclude each other. Each mode is a small user unit holding a
 # power-profiles-daemon profile (bapirlo-gaming-mode / bapirlo-quiet-mode); stopping it lets go,
 # and bapirlo-perfd puts the charger-based profile back. A mode does not survive a logout.
 # Anything a mode changed (banners, sounds, replay) is put back exactly as it was when it ends.
@@ -46,6 +48,7 @@ gaming() {
   case $1 in
     on)
       active gaming && return 0
+      active turbo && turbo off
       active quiet && quiet off
       hold gaming performance "Gaming mode"
       remember $NOTIF show-banners; gsettings set $NOTIF show-banners false
@@ -60,11 +63,38 @@ gaming() {
   esac
 }
 
+COSMOS=org.gnome.shell.extensions.bapirlo-cosmos
+COSMOS_DIR=$HOME/.local/share/gnome-shell/extensions/bapirlo-cosmos@bapirlo-os/schemas
+cosmos() { gsettings --schemadir "$COSMOS_DIR" "$@" 2>/dev/null; }
+
+turbo() {
+  case $1 in
+    on)
+      active turbo && return 0
+      active gaming && gaming off
+      active quiet && quiet off
+      powerprofilesctl get > "$STATE/turbo-profile.saved" 2>/dev/null
+      hold turbo performance "Kuro Turbo"
+      remember $NOTIF show-banners; gsettings set $NOTIF show-banners false
+      cosmos set $COSMOS turbo true ;;
+    off)
+      systemctl --user stop bapirlo-turbo-mode.service 2>/dev/null
+      # releasing the hold can land on "balanced" — put back exactly the profile Turbo started from
+      if [ -s "$STATE/turbo-profile.saved" ]; then
+        powerprofilesctl set "$(cat "$STATE/turbo-profile.saved")" 2>/dev/null; rm -f "$STATE/turbo-profile.saved"
+      fi
+      restore_key $NOTIF show-banners
+      cosmos set $COSMOS turbo false ;;
+    toggle) if active turbo; then turbo off; else turbo on; fi ;;
+  esac
+}
+
 quiet() {
   case $1 in
     on)
       active quiet && return 0
       active gaming && gaming off
+      active turbo && turbo off
       hold quiet power-saver "Quiet mode"
       remember $SOUND event-sounds; gsettings set $SOUND event-sounds false ;;
     off)
@@ -75,17 +105,19 @@ quiet() {
 }
 
 status() {
-  local g=false q=false d=false
+  local g=false q=false d=false t=false
   active gaming && g=true
+  active turbo && t=true
   active quiet && q=true
   [ "$(gsettings get $NOTIF show-banners)" = false ] && d=true
-  printf '{"gaming": %s, "quiet": %s, "dnd": %s, "profile": "%s"}\n' $g $q $d "$(powerprofilesctl get 2>/dev/null)"
+  printf '{"gaming": %s, "turbo": %s, "quiet": %s, "dnd": %s, "profile": "%s"}\n' $g $t $q $d "$(powerprofilesctl get 2>/dev/null)"
 }
 
 case "${1:-}:${2:-}" in
   gaming:on|gaming:off|gaming:toggle) gaming "$2" ;;
   quiet:on|quiet:off|quiet:toggle)    quiet "$2" ;;
+  turbo:on|turbo:off|turbo:toggle)    turbo "$2" ;;
   dnd:on|dnd:off|dnd:toggle)          dnd "$2" ;;
   status:*)                           status ;;
-  *) sed -n 2,9p "$0"; exit 1 ;;
+  *) sed -n 2,11p "$0"; exit 1 ;;
 esac

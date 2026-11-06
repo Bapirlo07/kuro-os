@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Kuro Recall — your private, local timeline of what you had open (written by the Kuro Windows extension).
+
+  kuro-recall                         open the timeline window
+  kuro-recall today | yesterday       that day: total, top apps, every window (oldest first)
+  kuro-recall day 2026-11-02          any day (also: tuesday, "3 days ago")
+  kuro-recall at "yesterday 3pm"      what you were in at that moment
+  kuro-recall search lab report       windows whose title/app has every word (newest first)
+  kuro-recall pause | resume | status stop / start recording
+  kuro-recall forget today|DAY|all    delete a day / everything
+  kuro-recall --json …                machine-readable (today, day, search, at)
+Data: ~/.local/share/bapirlo/recall/ (only you can read it). Idle time, the lock screen, password managers
+and private/incognito windows are never recorded.
+"""
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+import kuro_recall as R  # noqa: E402
+
+
+def gset(*args):
+    base = ["gsettings"]
+    if os.path.isdir(R.SCHEMA_DIR):
+        base += ["--schemadir", R.SCHEMA_DIR]
+    return subprocess.run(base + list(args), capture_output=True, text=True)
+
+
+def hm(t):
+    return dt.datetime.fromtimestamp(t).strftime("%H:%M")
+
+
+def show_day(day, as_json):
+    rows = R.merge(R.load(day))
+    if as_json:
+        print(json.dumps({"day": day.isoformat(), "rows": rows}))
+        return
+    top, tot = R.totals(rows)
+    print(f"{R.nice_day(day)} ({day.isoformat()}): {R.nice_secs(tot)} active")
+    if not rows:
+        print("  nothing recorded")
+        return
+    for name, s in top[:6]:
+        print(f"  {name:<28} {R.nice_secs(s)}")
+    print()
+    for r in rows:
+        if r["secs"] < 20:
+            continue
+        print(f"  {hm(r['s'])}–{hm(r['e'])}  {r.get('n', ''):<18.18} {r.get('t', '')[:80]}")
+
+
+def main(argv):
+    as_json = "--json" in argv
+    argv = [a for a in argv if a != "--json"]
+    if not argv:
+        os.execv(os.path.join(ROOT, "apps", "recall", "kuro-recall"), ["kuro-recall"])
+    cmd, rest = argv[0], argv[1:]
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if cmd in ("today", "yesterday"):
+        show_day(dt.date.today() - dt.timedelta(days=cmd == "yesterday"), as_json)
+        return 0
+    if cmd == "day":
+        day, _ = R.parse_when(" ".join(rest)) if rest else (dt.date.today(), None)
+        if not day:
+            print("which day? e.g. kuro-recall day 2026-11-02 / tuesday / 3 days ago", file=sys.stderr)
+            return 2
+        show_day(day, as_json)
+        return 0
+    if cmd == "at":
+        day, when = R.parse_when(" ".join(rest))
+        if not when:
+            print('when? e.g. kuro-recall at "yesterday 3pm"', file=sys.stderr)
+            return 2
+        r, dist = R.at(when)
+        if as_json:
+            print(json.dumps({"when": when, "row": r, "off": dist}))
+        elif not r:
+            print("nothing recorded that day")
+        else:
+            near = "" if dist == 0 else f"  (nearest — {R.nice_secs(dist)} away)"
+            print(f"{hm(r['s'])}–{hm(r['e'])}  {r.get('n', '')}: {r.get('t', '')}{near}")
+        return 0
+    if cmd == "search":
+        hits = R.search(rest, limit=30)
+        if as_json:
+            print(json.dumps(hits))
+            return 0
+        for h in hits:
+            d = dt.date.fromtimestamp(h["last"])
+            print(f"  {R.nice_day(d):<10} {hm(h['last'])}  {R.nice_secs(h['secs']):>9}  {h.get('n', ''):<16.16} {h.get('t', '')[:70]}")
+        if not hits:
+            print("  no match")
+        return 0
+    if cmd in ("pause", "resume"):
+        r = gset("set", R.SCHEMA, "recall-paused", "true" if cmd == "pause" else "false")
+        print(("Recall paused — nothing is recorded until: kuro-recall resume" if cmd == "pause" else "Recall recording again")
+              if r.returncode == 0 else f"could not change it: {r.stderr.strip()} (is the Kuro Windows extension installed?)")
+        return r.returncode
+    if cmd == "status":
+        en = gset("get", R.SCHEMA, "recall-enabled").stdout.strip()
+        pa = gset("get", R.SCHEMA, "recall-paused").stdout.strip()
+        keep = gset("get", R.SCHEMA, "recall-days").stdout.strip()
+        ds = R.days()
+        state = "off" if en == "false" else "paused" if pa == "true" else "recording" if en else "not installed"
+        print(f"Recall: {state} · keeps {keep or '?'} days · {len(ds)} day(s) stored in {R.DATA}")
+        return 0
+    if cmd == "forget":
+        what = " ".join(rest) or "today"
+        if what == "all":
+            print(f"forgot {R.forget(None)} day(s)")
+            return 0
+        day, _ = R.parse_when(what)
+        if not day:
+            print("which day? forget today | yesterday | 2026-11-02 | all", file=sys.stderr)
+            return 2
+        print(f"forgot {day.isoformat()}" if R.forget(day) else f"nothing stored for {day.isoformat()}")
+        return 0
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

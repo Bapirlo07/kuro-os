@@ -1,0 +1,79 @@
+/* Kuro Windows — Window Tabs (Kuro palette: ink #0E0A0D, red #E11D2E / #FF4655, text #F2E9EC) */
+.kw-strip {
+  background-color: rgba(14, 10, 13, 0.94);
+  border: 1px solid rgba(225, 29, 46, 0.30);
+  border-bottom-width: 0;
+  border-radius: 12px 12px 0 0;
+  padding: 3px 4px;
+  spacing: 4px;
+}
+.kw-strip.kw-pill {
+  border-bottom-width: 1px;
+  border-radius: 12px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+}
+.kw-tab {
+  border-radius: 8px;
+  padding: 0 6px 0 9px;
+  color: #CAB5BF;
+  background-color: rgba(242, 233, 236, 0.05);
+  transition-duration: 120ms;
+}
+.kw-tab:hover { background-color: rgba(225, 29, 46, 0.18); color: #F2E9EC; }
+.kw-tab.kw-active { background-color: rgba(225, 29, 46, 0.88); color: #FFFFFF; }
+.kw-tab-box { spacing: 7px; }
+.kw-tab-label { font-size: 9.5pt; font-weight: 600; }
+.kw-close { border-radius: 99px; padding: 3px; color: inherit; }
+.kw-close:hover { background-color: rgba(0, 0, 0, 0.35); }
+.kw-drop {
+  border: 3px solid #FF4655;
+  border-radius: 14px;
+  background-color: rgba(225, 29, 46, 0.14);
+}
+.kw-drop-label {
+  margin-top: 10px;
+  padding: 6px 16px;
+  border-radius: 99px;
+  background-color: #E11D2E;
+  color: #FFFFFF;
+  font-weight: 800;
+  letter-spacing: 1px;
+}
+
+/* Kuro Spaces (round 33) — ink #0E0A0D · crimson #E11D2E · ember #FF4655 · paper #F2E9EC */
+.ksp-chip { spacing: 4px; }
+.ksp-label { font-size: 9.5pt; font-weight: 700; color: #F2E9EC; }
+.ksp-menu { min-width: 340px; }
+.ksp-head { font-size: 8.5pt; font-weight: 800; letter-spacing: 1px; color: #E11D2E; }
+.ksp-dim { color: rgba(242, 233, 236, 0.6); font-size: 9.5pt; }
+.ksp-count { color: rgba(242, 233, 236, 0.5); font-size: 9pt; }
+.ksp-new { spacing: 8px; }
+.ksp-entry { padding: 6px 10px; border-radius: 9px; }
+.ksp-save { padding: 5px 14px; border-radius: 9px; background-color: #E11D2E; color: #ffffff; font-weight: 700; }
+.ksp-save:hover { background-color: #FF4655; }
+
+/* Kuro Switcher (round 34c) — no transitions or translucent cards on purpose: see switcher.js */
+.kws-popup { padding: 0 56px; }
+.kws-dim { background-color: rgba(6, 4, 6, 0.32); }
+.kws-list { background-color: rgba(18, 14, 17, 0.86); border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 28px; padding: 20px; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.50); }
+.kws-list .switcher-list-item-container { spacing: 10px; }
+.kws-list .item-box, .kws-list .item-box:selected, .kws-list .item-box:outlined, .kws-list .item-box:highlighted {
+  transition-duration: 0ms; padding: 9px; border-radius: 18px; border: none; box-shadow: none;
+  background-color: transparent; }
+.kws-list .item-box:hover { background-color: rgba(255, 255, 255, 0.045); }
+.kws-ring { border-radius: 18px; background-color: rgba(225, 29, 46, 0.10);
+  border: 2px solid rgba(240, 54, 72, 0.92); box-shadow: 0 0 20px rgba(225, 29, 46, 0.28); }
+.kws-card { spacing: 10px; }
+.kws-thumb { border-radius: 12px; background-color: rgba(255, 255, 255, 0.035); }
+.kws-caption { spacing: 8px; padding: 0 2px; }
+.kws-title { text-align: left; font-size: 9.5pt; font-weight: 500; color: rgba(242, 233, 236, 0.60); }
+.kws-list .item-box:selected .kws-title { font-weight: 600; color: #FFFFFF; }
+
+/* Kuro Privacy Screen (round 35) */
+.kps-chip { spacing: 6px; padding: 0 4px; }
+.kps-icon { color: #F2C6D4; }
+.kps-label { font-size: 9.5pt; font-weight: 600; color: rgba(242, 233, 236, 0.92); }
+.kps-auto .kps-icon, .kps-auto .kps-label { color: rgba(242, 233, 236, 0.60); }
+.kps-head { font-size: 8pt; font-weight: 700; letter-spacing: 1px; color: rgba(242, 233, 236, 0.45); }
+.kps-dim { font-size: 8.5pt; color: rgba(242, 233, 236, 0.50); }

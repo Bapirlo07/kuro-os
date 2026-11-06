@@ -19,6 +19,10 @@
       <summary>Living OS: dock glow / dust by use and a garden that grows on the wallpaper</summary></key>
     <key name="smooth-guard" type="b"><default>true</default>
       <summary>Smooth Guard: when the shell stutters or the battery is low, pause the eye-candy until it's calm</summary></key>
+    <key name="meter" type="b"><default>true</default>
+      <summary>Smoothness meter in the top bar (dot + fps; click for the last hitches and their cause)</summary></key>
+    <key name="turbo" type="b"><default>false</default>
+      <summary>Kuro Turbo (F7): hold Lite — effects and the live video wallpaper pause until Turbo ends</summary></key>
     <key name="dilation-key" type="as"><default><![CDATA[['<Super><Shift>z']]]></default>
       <summary>Time dilation: hold to slow time</summary></key>
     <key name="planet-key" type="as"><default><![CDATA[['<Super><Alt>p']]]></default>

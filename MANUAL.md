@@ -99,14 +99,16 @@ Commands in `code` go in a terminal (Alacritty, or the drop-down one on [[Super+
 | **Start menu (ArcMenu)** | Apps, search, places | Tap [[Super]] |
 | **Run box** | Spotlight-style search / launcher | [[Super+Space]] |
 | **Clipboard history** | Everything you copied | [[Super+V]] |
-| **Emoji picker** | Search and paste emoji | [[Super+.]] |
+| **Emoji picker** | Search and paste emoji | [[Super+.]] — off since round 32 (Emoji Copy) |
 | **Focus timer** | 25 min focus blocks + 5 min breaks in the top bar, next to the clock. Notification pop-ups stay off during a block. Click = pause, right-click = stop. The Welcome app's FOCUS card shows today, this week and your streak | [[Super+Alt+F]] · Start menu → Focus Timer · `bapirlo-focus` (`start 50`, `stats`, `set 50 10`) |
 | **Vault** | An encrypted folder (`~/Vault`) for private files; locks itself after 15 min idle, on lock and on logout | [[Super+Alt+V]] · Control Centre → Vault |
 | **Bitwarden** | Password manager | Start menu → Bitwarden |
-| **Downloads tidy** | Once a day sorts loose files in Downloads into folders; old installers and duplicate files go to the Bin | Automatic · `bapirlo-tidy --dupes` to clear duplicates now |
+| **Downloads tidy** | Files new downloads within about a minute: CVs, cover letters and lessons by module (read from the document itself); renames generic CVs and letters; old installers and duplicates go to the Bin | Automatic · `bapirlo-tidy --undo` puts back the last run · `bapirlo-tidy --dupes` clears duplicates now |
 | **Google Drive** | Drive as a folder (`~/GoogleDrive`) | `bapirlo-gdrive setup` once |
 | **Picture-in-picture** | PiP windows from Chrome/Firefox are pinned (on top, on every workspace) and remember their place. Unpin / pin again — works on any window | Automatic · [[Super+Alt+K]] pin/unpin the focused window · window menu → *Always on Top* |
 | **Pop-out (any window)** | A live mini copy of any window (video, call, game, build log) floats in a corner above everything, on every workspace — minimise the original or leave its workspace and it keeps playing. Drag = move (snaps to a corner), scroll = size, Ctrl+scroll = see-through, double-click = go to the window, middle-click / ✕ = close. Hidden in the overview and when locked | [[Super+Alt+I]] on the window (again closes it) · window menu ([[Alt+Space]] or right-click the title bar) → *Picture in Picture* |
+| **Window Tabs** | Any windows share one frame as tabs, like browser tabs. Drag a window by its title bar onto the top edge of another, wait for the red frame, let go. Click a tab = show it, middle-click / × = close, right-click = pull it out | Drag · [[Super+Alt+J]] tab with the window behind (on a tab: pull it out) · `Super+Alt+]` / `Super+Alt+[` next / previous tab |
+| **Kuro Recall** | A private timeline of what you had open, day by day (this PC only, 30 days). Type words from a window title — or `recall tuesday` — in the overview to find it again | [[Super+Alt+H]] · app grid → Kuro Recall · `kuro-recall` |
 | **Caffeine** | Stop the screen from sleeping (e.g. during a lecture video) | Control Centre → Caffeine |
 | **Files** | File manager, with Windows bookmarks | [[Super+E]] · dock |
 
@@ -174,10 +176,18 @@ Commands in `code` go in a terminal (Alacritty, or the drop-down one on [[Super+
 | [[Super+S]] | Control Centre |
 | [[Shift+Super+S]] | GNOME's original quick settings ("Classic") |
 | [[Super+A]] | Kuro AI terminal (Claude) |
-| [[Super+Enter]] | Drop-down terminal (ddterm) |
+| [[Super+Enter]] | Drop-down terminal (ddterm) — *off since round 32; turn ddterm back on in Extensions to use it* |
 | [[Super+E]] | Files (home folder) |
+| [[F7]] | **Kuro Turbo** on / off (plain F7, no Fn; Fn+F7 works too) |
+| [[Super+Tab]] | **Kuro Switcher** — live previews of your windows (Tab / ← → move, W close, let go to switch) |
+| [[Super+Ctrl+P]] | **Kuro Privacy Screen** — frosted glass over your windows; [[Super+Ctrl+Shift+P]] switches the look: *Spotlight* (soft clear patch glides after the pointer), *Focus* (only the window you're using is clear), *Hide all*. Password managers and banking tabs are frosted on their own (Auto). Top-bar chip + Control Centre tile; banners wait while it's on; [[Super]]+scroll / [[Super+Shift]]+scroll size the spotlight; `kuro-privacy` |
+| [[Super+P]] | **Kuro Displays** — portable / external monitor picker: Extend, Mirror, one screen, which screen has the bars, side, rotate, text size, refresh, dim (the laptop's display key too) |
+| [[Super+Shift+B]] | Move the top bar + dock to the screen the pointer is on |
+| [[Super+Alt+Space]] | **Kuro Spaces** menu (save / open a window setup) |
+| 4-finger swipe ← → / ↓ ↑ · 3-finger pinch / spread · 4-finger hold | Space prev/next · desktop / windows back · app grid / desktop · Turbo |
+| [[Space]] (in Files) | **Kuro Quick Look** preview of the selected file · ← → next file · Enter open · Esc close |
 | [[Super+V]] | Clipboard history |
-| [[Super+.]] | Emoji picker |
+| [[Super+.]] | Emoji picker (Emoji Copy) — *off since round 32; turn Emoji Copy back on in Extensions to use it* |
 | [[Super+L]] | Lock the screen |
 | [[Super+N]] | Focus the newest notification |
 | [[Super+D]] | Show the desktop |
@@ -220,6 +230,9 @@ Commands in `code` go in a terminal (Alacritty, or the drop-down one on [[Super+
 | [[Shift+Super+H]] | Kuro Writer on the clipboard text |
 | [[Super+Alt+8]], [[Super+Alt+=]] / [[Super+Alt+-]] | Magnifier on, zoom in / out |
 | [[Super+Alt+S]] | Screen reader on / off |
+| [[Super+Alt+J]] | Window Tabs: tab the focused window with the one behind it / pull a tab out |
+| `Super+Alt+]` / `Super+Alt+[` | Next / previous tab |
+| [[Super+Alt+H]] | Kuro Recall — your timeline of what you had open |
 | [[Super+F1]] | GNOME help |
 | [[Ctrl+Alt+Delete]] | Log out dialog |
 | [[Super+Escape]] | Give shortcuts back if an app grabbed the keyboard |
@@ -393,6 +406,66 @@ Your Lectern data in the top bar (it replaced Kuro Creature and Kuro Optics on 2
   `kuro-study status`.
 - *Off:* `gnome-extensions disable bapirlo-study@bapirlo-os`.
 
+### Kuro Windows (round 31)
+- **Window Tabs.** Drag a window by its title bar onto the *top edge* of another window (or onto a tab strip). After a third of
+  a second a red frame says *Drop to make tabs*; let go and both live in one frame with a tab strip on top. Hidden tabs are
+  minimised (no animation), so Alt+Tab or the dock to one shows it in the frame. Move or resize the shown window and the group
+  follows; maximise it and the tabs shrink to a pill over its title bar. [[Super+Alt+J]] tabs the focused window with the one
+  behind it, or pulls a tab out. Turning the extension off gives every window back.
+- **Kuro Recall.** Records which window you're in (app + title, start, end) to `~/.local/share/bapirlo/recall/` — only you can
+  read it, nothing leaves the PC, kept 30 days (`recall-days`). Never recorded: idle time (3 min), the lock screen, password
+  managers (`recall-exclude`), private / incognito windows, stops shorter than 5 s. Find things from the overview / Kuro Search:
+  any words from a title ("lab report"), or `recall yesterday 3pm`. The **Kuro Recall** app ([[Super+Alt+H]]) shows a day:
+  time per app, files you opened, the timeline by hour; ◀ ▶ change day, Ctrl+F searches every day, menu → Pause / Forget.
+  Terminal: `kuro-recall today | search WORDS | at "yesterday 3pm" | pause | resume | forget today|all`.
+- *Off:* `gsettings --schemadir ~/.local/share/gnome-shell/extensions/bapirlo-windows@bapirlo-os/schemas set org.gnome.shell.extensions.bapirlo-windows tabs-enabled false`
+  (or `recall-enabled false`), all of it: `bash ~/bapirlo-os/3100-windows.sh restore`.
+
+### Smooth & Crisp (round 32)
+- **Why it was jerky.** The shell paused ~100 ms every 10 s: GNOME Shell's JavaScript memory clean-up, which grows with every
+  extension loaded (and copies of turned-off extensions stay in memory until you log out). Round 32 switched off 12 unused
+  extensions (Physics, Zoom Canvas, Game, Lens, Throw-to-phone, Air gestures, Logo/Places/Drive menus, Coverflow Alt-Tab,
+  ddterm, Emoji Copy), made Kuro Guardian and Kuro Doctor ask the shell for all extension states in one call (they used to start
+  49 `gnome-extensions` processes a minute) and fixed the Smooth Guard's frame timing (idle gaps looked like 500 ms frames, so it
+  kept pausing the live wallpaper). Extensions back: Extensions app, or `bash ~/bapirlo-os/3200-round32.sh restore`.
+- **Kuro Turbo** ([[F7]]). Holds the *performance* profile (MSI Turbo fans/clocks, even on battery), holds notification
+  banners, pauses the Kuro effects and the live wallpaper (Smooth Guard *Lite*). F7 again → everything back, including the exact
+  power profile you were on. Ends by itself at logout. The MSI Pulse sends `XF86Tools` for plain F7 (Fn+F7 = `F7`); both are
+  bound, and the Tools key no longer opens Settings. Terminal: `kuro-turbo on|off|status`, `bapirlo-mode turbo on|off`.
+- **Smoothness meter.** The dot in the top bar: green smooth · amber a few hitches in the last minute · red stuttering; the
+  number is the live frame rate while something moves. Click it: hitches with time, length and most likely cause (*an app
+  opening*, *an app using N % CPU*, *shell memory clean-up*, *GPU / display*). *Off:* its menu → *Hide the meter*, or
+  `gsettings --schemadir ~/.local/share/gnome-shell/extensions/bapirlo-cosmos@bapirlo-os/schemas set org.gnome.shell.extensions.bapirlo-cosmos meter false`.
+- **Kuro Quick Look.** In Files select a file and press [[Space]]: photos (scroll / pinch to zoom), videos and music, PDFs
+  (every page), code and text (colours), folders (what's inside), archives (the list, nothing unpacked), anything else as its
+  thumbnail + details. ← → next file, Enter open, F2 rename, Delete wastebasket, Ctrl+C copy the path, Esc / Space close.
+  Also `kuro-quicklook FILE`. It replaces GNOME's "sushi" previewer through `~/.local/share/dbus-1/services/org.gnome.NautilusPreviewer.service`
+  — delete that file to get sushi back.
+- **Readable apps in light mode.** `~/.config/gtk-4.0/kuro-readable.css` keeps libadwaita's dark-mode text/card colours in
+  both modes (the Kuro theme has only dark surfaces). Undo: `bash ~/bapirlo-os/gtk-readable/install.sh restore`.
+
+### Spaces, gestures & battery (round 33)
+- **Kuro Spaces.** Top-bar chip (the active Space's name) or [[Super+Alt+Space]]: type a name → *Save* stores the windows on
+  screen (app, position, size, workspace, maximised / fullscreen) in `~/.local/share/bapirlo/spaces.json`. Clicking a Space
+  moves matching windows back, starts apps that aren't running (their windows are placed as they appear, for 40 s) and
+  minimises — never closes — everything else; *Leave* brings those back. *Update* re-saves, *Delete* removes. Tabs and folders
+  inside apps come from the apps' own session restore.
+- **Touchpad gestures.** GNOME keeps 3 fingers (workspaces ← →, overview ↑ ↓). Kuro: 4-finger ← → previous / next Space,
+  ↓ show desktop (PiP and always-on-top windows stay), ↑ windows back, 3+ finger pinch → app grid, spread → desktop, rest four
+  fingers and lift → Kuro Turbo. Change any: `gsettings --schemadir ~/.local/share/gnome-shell/extensions/bapirlo-windows@bapirlo-os/schemas set org.gnome.shell.extensions.bapirlo-windows touch-4-down 'media-play'`
+  (actions: space-prev space-next desktop restore app-grid overview turbo media-play media-next media-prev none);
+  all off: `… touch-enabled false`.
+- **Kuro Switcher** ([[Super+Tab]]). Live previews of the windows (current workspace, most recent first) instead of
+  app icons; the desktop dims, the row glides in, the selected window lifts with a crimson glow. W / F4 closes the selected
+  one. Off: `… set org.gnome.shell.extensions.bapirlo-windows switcher-enabled false`; Alt+Tab too: `switcher-alt-tab true`.
+- **Battery Brain** (inside `kuro-power.service`, every 20 s). *Kuro Battery* app / `kuro battery`: time left at your pace
+  (average draw of the last 10 min), "charge by" (when that pace reaches 10 %), the last 24 h with the pace projected 3 h
+  ahead, and today's drain by app (an estimate: power above your idle draw shared by CPU use; screen / Wi-Fi / GPU = system).
+  Warnings at about 60 and 25 min left. **Background saver** (battery only): an app that isn't in front and keeps more than
+  half a core busy for 3 min gets `CPUQuota=30%` on its own scope (no sudo, nothing closed) — lifted when you switch to it,
+  plug in, or press *Let it run*. Games, terminals, IDEs, calls and music are never touched. `kuro battery saver off`,
+  `kuro battery warn off`. Data: `~/.local/state/bapirlo/battery/`. Undo the round: `bash ~/bapirlo-os/3300-round33.sh restore`.
+
 ### Power, performance & games
 
 - **Power modes (bapirlo-perfd).** On mains power it picks Performance (MSI Turbo); on battery it picks Power Saver (Eco + silent fans).
@@ -415,9 +488,10 @@ Your Lectern data in the top bar (it replaced Kuro Creature and Kuro Optics on 2
 
 - **Vault.** An encrypted folder (gocryptfs). Unlock it with [[Super+Alt+V]] and your Vault password. It locks after 15 minutes idle, on screen lock, before suspend and at logout.
   **Without the password or the recovery key it can't be opened, by anyone.**
-- **Downloads tidy.** Runs once a day and moves loose files into folders. Installers older than 30 days go to the Bin, never deleted.
+- **Downloads tidy.** Files new downloads within about a minute, and does a full pass once a day. Installers older than 30 days go to the Bin, never deleted.
   *Duplicates:* identical files (e.g. `CV.pdf` and `CV (1).pdf`) keep one copy and the rest go to the Bin. Run `bapirlo-tidy --dupes` to do it right now, or `bapirlo-tidy --dupes --dry-run` to just see the list.
-  *Off:* `systemctl --user disable --now bapirlo-tidy.timer`.
+  *Documents:* filed by what they say into `Documents/CVs`, `Cover Letters` (+ `With CV`), `Lessons/<module>` (+ `Coursework`), `Job Applications` or `Other`. Modules come from Lectern. A file you move into a subfolder yourself stays there. `bapirlo-tidy --undo` puts back the last run.
+  *Off:* `systemctl --user disable --now bapirlo-tidy.timer bapirlo-tidy-watch.path`.
 - **Shoulder-surf guard.** When the webcam sees a second face behind you, the screen blurs and notification
   banners wait until it's gone. Click the blur = "it's fine" for 2 minutes. A face that never moves for 30 s (a poster) is ignored.
   It shares the camera daemon with air gestures; nothing is saved or sent. *On / off:* `bapirlo-guard on|off`, `bapirlo-guard snooze 30`.
@@ -572,3 +646,16 @@ GNOME updates switch off any extension that doesn't list the new version. Kuro D
 ---
 
 *Kuro OS · CachyOS + GNOME 51 · scripts, backups and this manual live in `~/bapirlo-os` (a git repo; push instructions in README).*
+
+## Kuro Displays (portable and external monitors)
+
+Plug the screen in. The top bar and dock (and overview, notifications, Dynamic Island, desk widgets) move to it and a toast offers **Options**. Unplug it and they come back to the laptop. Kuro remembers each screen, so next time it comes back the way you left it.
+
+- **Super+P** (or the chip in the top bar, or the *Displays* tile in the Control Centre) opens the picker. Keys: `1` laptop only, `2` Extend, `3` Mirror, `4` external only; arrows + Enter; Esc closes.
+- **Click a screen in the little map** to send the bars there, or press **Super+Shift+B** on the screen you want them on.
+- **Dim** darkens the picture in software, for screens whose brightness buttons are fiddly. It doesn't lower the screen's backlight.
+- **External only** and **Refresh** could leave you with a blank screen, so they undo themselves after 15 s unless you press **Keep**.
+- **Close the lid** with a screen connected and everything moves to it, without suspending.
+- From a terminal: `kuro-displays status`, `extend`, `mirror`, `laptop`, `external`, `bars laptop|external|here`, `side left|right|above|below`, `rotate 0|90|180|270`, `scale 100|125|150|200`, `dim 0-85`.
+- **No picture?** Check the screen has power (many portables need a second cable) and that the USB-C cable carries video; many charging cables don't.
+- Choices live in `~/.local/state/bapirlo/displays.json`. Turn it off with `gnome-extensions disable bapirlo-displays@bapirlo-os` (GNOME's own switcher comes back). Undo the round: `bash ~/bapirlo-os/3600-displays.sh restore`.
