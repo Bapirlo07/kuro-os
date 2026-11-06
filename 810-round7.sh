@@ -33,7 +33,7 @@ DCONF_PATHS=(/org/gnome/shell/extensions/bapirlo-desk/ /org/gnome/shell/extensio
              /org/gnome/shell/extensions/gsconnect/ $KB/)
 NEW_APPS=(os.bapirlo.Launchpad.desktop os.bapirlo.iCloud.desktop os.bapirlo.Vault.desktop
           os.bapirlo.AirPlay.desktop localsend.desktop uxplay.desktop rustdesk.desktop)
-NEW_UNITS=(bapirlo-tidy.service bapirlo-tidy.timer bapirlo-icloud.service bapirlo-icloud.timer bapirlo-vault-guard.service)
+NEW_UNITS=(bapirlo-tidy.service bapirlo-tidy.timer bapirlo-tidy-watch.path bapirlo-tidy-watch.service bapirlo-icloud.service bapirlo-icloud.timer bapirlo-vault-guard.service)
 CAPTIONS=net.sapples.LiveCaptions
 
 apply() {
@@ -112,7 +112,7 @@ PY
   systemctl --user restart bapirlo-lockd.service   # picks up "lock the Vault with the screen"
 
   echo "== 5/7 Downloads auto-tidy (daily)"
-  systemctl --user enable --now bapirlo-tidy.timer
+  systemctl --user enable --now bapirlo-tidy.timer bapirlo-tidy-watch.path
   systemctl --user list-timers bapirlo-tidy.timer --no-pager | head -2
 
   echo "== 6/7 LibrePods (AirPods)"
@@ -148,7 +148,7 @@ restore() {
   for e in $CC $BAR; do [ -d "$BK/ext/$e" ] && { rm -rf "${EXT:?}/$e"; cp -a "$BK/ext/$e" "$EXT/"; }; done
   restore_dconf "$BK" "${DCONF_PATHS[@]}"
   while IFS=$'\t' read -r schema key value; do gsettings set "$schema" "$key" "$value"; done < "$BK/keys.tsv"
-  systemctl --user disable --now bapirlo-tidy.timer bapirlo-icloud.timer bapirlo-vault-guard.service 2>/dev/null || true
+  systemctl --user disable --now bapirlo-tidy.timer bapirlo-tidy-watch.path bapirlo-icloud.timer bapirlo-vault-guard.service 2>/dev/null || true
   for u in "${NEW_UNITS[@]}"; do rm -f "$UNITS/$u"; [ -e "$BK/units/$u" ] && cp -a "$BK/units/$u" "$UNITS/"; done
   systemctl --user daemon-reload
   for a in "${NEW_APPS[@]}"; do rm -f "$APPS/$a"; [ -e "$BK/apps/$a" ] && cp -a "$BK/apps/$a" "$APPS/"; done

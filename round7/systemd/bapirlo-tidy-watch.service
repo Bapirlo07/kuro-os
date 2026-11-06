@@ -1,0 +1,9 @@
+[Unit]
+Description=Kuro OS — file new downloads (waits for them to finish, then exits)
+
+[Service]
+Type=oneshot
+ExecStart=%h/bapirlo-os/bin/bapirlo-tidy --watch
+TimeoutStartSec=20min
+Nice=19
+IOSchedulingClass=idle

@@ -1,0 +1,10 @@
+[Unit]
+Description=Kuro OS — file new downloads as soon as they arrive
+
+[Path]
+PathChanged=%h/Downloads
+PathChanged=%h/Downloads/Documents
+Unit=bapirlo-tidy-watch.service
+
+[Install]
+WantedBy=default.target

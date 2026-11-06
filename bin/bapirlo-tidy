@@ -1,33 +1,63 @@
 #!/usr/bin/env python3
-"""Kuro OS — tidy ~/Downloads once a day.
+"""Kuro OS — keep ~/Downloads tidy: new files sorted within a minute, a full pass once a day.
 
-  bapirlo-tidy            sort now (skipped if it already ran today — the daily timer)
-  bapirlo-tidy --force    sort now even if it ran today
+  bapirlo-tidy            full pass (skipped if it already ran today — the daily timer)
+  bapirlo-tidy --force    full pass even if it ran today
+  bapirlo-tidy --watch    sort new files as they settle (what bapirlo-tidy-watch.path runs)
   bapirlo-tidy --dry-run  show what it would do, change nothing
   bapirlo-tidy --dupes    only bin duplicates, now (add --dry-run to just list them)
+  bapirlo-tidy --undo     put back everything the last run moved or renamed
 
 Loose files in ~/Downloads go into Documents, Images, Videos, Installers, Archives
 (~/Downloads/iPhone is where LocalSend puts what your iPhone sends — left alone).
+Documents are read and filed by what they say:
+  Documents/CVs, Documents/Cover Letters (+ With CV), Documents/Lessons/<module>[/Coursework],
+  Documents/Job Applications, Documents/Other
+Modules come from Lectern (~/.config/Lectern/data/modules.json), so a new module gets its own folder.
+A generically named CV or letter ("CV (7).pdf") is renamed after its focus or the role applied for.
+Files you put inside a subfolder yourself are never re-sorted: moving one is how you correct a mistake.
+
 Installers older than 30 days go to the BIN (Files → Trash; restorable), never deleted.
 Never touches: folders, files still downloading (.crdownload/.part/…), files changed in the
-last 10 minutes, hidden files, or anything with no known type. Name clashes get " (2)".
-Duplicates (byte-identical files anywhere in Downloads except iPhone/) keep one copy — a name
-without " (1)"/"copy" first, so "CV.pdf" beats "CV (1).pdf", then the newest — the rest go to the BIN.
-Ends with one notification summarising what moved.
+last minute, hidden files, or anything with no known type. Name clashes get " (2)".
+Duplicates keep one copy — a name without " (1)"/"copy" first, so "CV.pdf" beats "CV (1).pdf", then the
+newest — the rest go to the BIN. A duplicate is byte-identical, or the same format with the same words
+(a re-exported PDF). A .docx and .pdf of one document are both kept: one edits, the other sends.
+Every move is logged to ~/.local/state/bapirlo/tidy-log.jsonl. Ends with one notification.
 """
 import datetime
 import hashlib
+import html
+import json
 import os
 import re
 import subprocess
 import sys
 import time
+import zipfile
 from pathlib import Path
 
 DL = Path.home() / "Downloads"
-STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "bapirlo/tidy-last"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "bapirlo"
+STATE = STATE_DIR / "tidy-last"
+LOG = STATE_DIR / "tidy-log.jsonl"
+TEXT_CACHE = STATE_DIR / "tidy-text-cache.json"
+MODULES = Path.home() / ".config/Lectern/data/modules.json"
+RUN_ID = str(int(time.time()))
 INSTALLER_DAYS = 30
-SETTLE_S = 600
+SETTLE_S = 60
+WATCH_MAX_S = 900
+MIN_WORDS_SAME_TEXT = 50    # scans have no text: never call two of them "the same"
+
+# Other codes a module's own documents use for it (old code on tutorials, sister code on the group project).
+MODULE_ALIASES = {"CS2005": "CS2605", "CS2801": "CS2701", "CS2802": "CS2701"}
+GROUP_PROJECT = "CS2701"
+GROUP_WORDS = re.compile(r"aquasafe|sprint|backlog|brainstorm|gap.analysis|frontend.tasks|^deliverable", re.I)
+COURSEWORK = re.compile(r"brief|deliverable|assess|coursework|submission|backlog|sprint|brainstorm|gap.analysis"
+                        r"|frontend.tasks|aquasafe", re.I)
+JOB_WORDS = re.compile(r"application.kit|candidate.report|assessment.games|placement|\bjob\b|interview|\boffer\b", re.I)
+LESSON_WORDS = re.compile(r"lecture|tutorial|\blab\b|lab.?sheet|slides|seminar|\bweek.?\d", re.I)
+GENERIC_NAME = re.compile(r"^(.*?)[\s_-]*(cv|resume|cover[\s_-]*letter)$", re.I)
 
 TYPES = {
     "Documents": {".pdf", ".doc", ".docx", ".odt", ".rtf", ".txt", ".md", ".xls", ".xlsx", ".ods", ".csv",
@@ -77,20 +107,161 @@ def digest(p: Path) -> str:
     return h.hexdigest()
 
 
+def age(p: Path, now: float) -> float:
+    st = p.stat()
+    return now - max(st.st_mtime, st.st_ctime)
+
+
+def still_downloading(p: Path) -> bool:
+    return (p.suffix.lower() in PARTIAL or p.stat().st_size == 0
+            or any(p.with_name(p.name + ext).exists() for ext in PARTIAL))
+
+
+def log_move(src: Path, dst: Path):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a") as f:
+        f.write(json.dumps({"run": RUN_ID, "src": str(src), "dst": str(dst)}) + "\n")
+
+
+def read_text(p: Path) -> str:
+    """The first pages of a document as one line of text; "" if it can't be read (it's then filed by name)."""
+    ext = p.suffix.lower()
+    try:
+        if ext == ".pdf":
+            out = subprocess.run(["pdftotext", "-l", "6", "-layout", str(p), "-"],
+                                 capture_output=True, text=True, errors="ignore", timeout=30).stdout
+        elif ext in (".docx", ".pptx", ".xlsx"):
+            parts = []
+            with zipfile.ZipFile(p) as z:
+                for info in sorted(z.infolist(), key=lambda i: i.filename):
+                    if (re.fullmatch(r"word/document\.xml|ppt/slides/slide\d+\.xml|xl/sharedStrings\.xml", info.filename)
+                            and info.file_size < 30_000_000):
+                        xml = z.read(info).decode("utf8", "ignore")
+                        parts.append(html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"</(w:p|a:p|si)>", " ", xml))))
+            out = " ".join(parts)
+        elif ext in (".txt", ".md", ".rtf", ".tex", ".csv"):
+            with p.open(errors="ignore") as f:
+                out = f.read(200_000)
+        else:
+            return ""
+    except (OSError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError):
+        return ""
+    return re.sub(r"\s+", " ", out).strip()
+
+
+def lectern_modules() -> dict:
+    """{"CS2601": "CS2601 Software Development and Management", …}"""
+    try:
+        mods = json.loads(MODULES.read_text())
+    except (OSError, ValueError):
+        return {}
+    return {m["code"].strip().upper(): re.sub(r"\s+", " ", f'{m["code"]} {m["title"]}').replace("/", "-").strip()
+            for m in mods if m.get("code") and m.get("title")}
+
+
+def module_folder(code: str, mods: dict) -> str:
+    code = MODULE_ALIASES.get(code, code)
+    return mods.get(code, code)
+
+
+def classify(name: str, ext: str, text: str, mods: dict) -> str:
+    """The folder under Documents for a document."""
+    head = text[:600]
+    low = text.lower()
+    code_re = r"(?<![A-Za-z])CS\s?(\d{4})"
+    if JOB_WORDS.search(name):
+        return "Job Applications"
+    if GROUP_WORDS.search(name) or re.match(r"deliverable \d", head, re.I):
+        return f"Lessons/{module_folder(GROUP_PROJECT, mods)}/Coursework"
+
+    if len(text.split()) < 3000:
+        letter = re.search(r"\bdear\b", low) is not None and re.search(r"\bappl(ying|y|ication)\b", low) is not None
+        cv = ("skills summary" in low or
+              ("education" in low and "experience" in low and ("profile" in low or "projects" in low)))
+        named_cv = re.search(r"(^|[\s_-])(cv|resume)([\s_.-]|$)", name, re.I) is not None
+        named_letter = re.search(r"cover[\s_-]*letter", name, re.I) is not None
+        letter, cv = letter or named_letter, (cv and letter) or named_cv or (cv and not letter)
+        if letter and cv:
+            return "Cover Letters/With CV"
+        if letter:
+            return "Cover Letters"
+        if cv:
+            return "CVs"
+
+    code = re.search(code_re, name, re.I)
+    if not code and ext not in (".md", ".txt"):
+        code = re.search(code_re, head, re.I)
+    if code:
+        folder = module_folder("CS" + code.group(1), mods)
+    else:
+        title = next((f for c, f in mods.items() if f[len(c):].strip().lower() in head.lower()), None)
+        if not title:
+            return "Lessons/General" if LESSON_WORDS.search(name) else "Other"
+        folder = title
+    return f"Lessons/{folder}/Coursework" if COURSEWORK.search(name) else f"Lessons/{folder}"
+
+
+def clean_label(label: str) -> str:
+    label = re.sub(r"[/\\:*?\"<>|]", "-", label)
+    label = re.sub(r"\s+", " ", label).strip(" -.,")
+    if len(label) > 60:
+        label = label[:60].rsplit(" ", 1)[0].rstrip(" -.,&")
+    return label[:1].upper() + label[1:]
+
+
+def nicer_name(p: Path, text: str, folder: str) -> str:
+    """Keep a specific name; give "CV (7).pdf" a useful one so it can be told apart from the rest."""
+    stem = COPY_MARK.sub("", p.stem)
+    m = GENERIC_NAME.match(stem)
+    if not m or folder not in ("CVs", "Cover Letters"):
+        return p.name
+    who = re.sub(r"[_-]+", " ", m.group(1)).strip()
+    if len(who.split()) > 2 or re.search(r"\d", who):   # "Jo Bloggs Acme CV" already says what it's for
+        return p.name
+    kind_ = "CV" if folder == "CVs" else "Cover Letter"
+    if folder == "CVs":
+        found = re.search(r"skills summary\s*[•●\-]?\s*([^:•●]{3,50}):", text, re.I)
+        label = found.group(1) if found else ""
+    else:
+        found = re.search(r"appl(?:ying|y) for\s+(.{5,140}?)(?=,|\.|\s+from\s|\s+starting\s|\s+beginning\s)", text, re.I)
+        label = re.sub(r"^(the|your|a|an)\s+|\b(\d+|twelve|year)[- ](month|long)\s+", "", found.group(1), flags=re.I) if found else ""
+        label = re.sub(r"^(the|your|a|an)\s+", "", label, flags=re.I)
+    label = clean_label(label) or datetime.date.fromtimestamp(p.stat().st_mtime).isoformat()
+    return f"{(who + ' ') if who else ''}{kind_} - {label}{p.suffix}"
+
+
+def text_digest(p: Path, cache: dict) -> str:
+    """Hash of a document's words, cached by size+mtime; "" if it has too few words to compare."""
+    st = p.stat()
+    key = f"{p}|{st.st_size}|{st.st_mtime_ns}"
+    if key not in cache:
+        words = re.findall(r"\w+", read_text(p).lower())
+        cache[key] = hashlib.sha256(" ".join(words).encode()).hexdigest() if len(words) >= MIN_WORDS_SAME_TEXT else ""
+    return cache[key]
+
+
+def bin_group(group: list, dry: bool, why: str) -> int:
+    not_filed = (DL, DL / "Documents")
+    group.sort(key=lambda p: (p.parent in not_filed, bool(COPY_MARK.search(p.stem)), -p.stat().st_mtime, str(p)))
+    keep, n = group[0], 0
+    for p in group[1:]:
+        print(f"{p.relative_to(DL)} → bin ({why} {keep.relative_to(DL)})")
+        if dry or subprocess.run(["gio", "trash", "--", str(p)]).returncode == 0:
+            n += 1
+    return n
+
+
 def bin_dupes(dry: bool, now: float) -> int:
-    """Bin byte-identical copies; returns how many went (or would go) to the bin."""
+    """Bin duplicates; returns how many went (or would go) to the bin."""
     by_size = {}
-    for d in [DL] + [DL / f for f in TYPES]:
-        if not d.is_dir():
+    files = [p for p in DL.iterdir() if p.is_file()]
+    for f in TYPES:
+        if (DL / f).is_dir():
+            files += [p for p in (DL / f).rglob("*") if p.is_file()]
+    for p in files:
+        if p.is_symlink() or p.name.startswith(".") or still_downloading(p) or age(p, now) < SETTLE_S:
             continue
-        for p in d.iterdir():
-            if not p.is_file() or p.is_symlink() or p.name.startswith("."):
-                continue
-            if p.suffix.lower() in PARTIAL or now - p.stat().st_mtime < SETTLE_S:
-                continue
-            st = p.stat()
-            if st.st_size:
-                by_size.setdefault(st.st_size, []).append(p)
+        by_size.setdefault(p.stat().st_size, []).append(p)
 
     binned = 0
     for same_size in by_size.values():
@@ -103,21 +274,135 @@ def bin_dupes(dry: bool, now: float) -> int:
             except OSError:
                 continue
         for group in by_hash.values():
-            if len(group) < 2:
-                continue
-            group.sort(key=lambda p: (bool(COPY_MARK.search(p.stem)), -p.stat().st_mtime, str(p)))
-            keep, extra = group[0], group[1:]
-            for p in extra:
-                print(f"{p.relative_to(DL)} → bin (duplicate of {keep.relative_to(DL)})")
-                if dry or subprocess.run(["gio", "trash", "--", str(p)]).returncode == 0:
-                    binned += 1
+            if len(group) >= 2:
+                binned += bin_group(group, dry, "duplicate of")
+
+    # Same format, same words, different bytes: the same document saved or exported twice.
+    try:
+        old = json.loads(TEXT_CACHE.read_text())
+    except (OSError, ValueError):
+        old = {}
+    cache, by_text = {k: v for k, v in old.items()}, {}
+    docs = DL / "Documents"
+    for p in list(DL.iterdir()) + (list(docs.rglob("*")) if docs.is_dir() else []):
+        if (p.is_file() and not p.is_symlink() and not p.name.startswith(".")
+                and p.suffix.lower() in (".pdf", ".docx", ".pptx") and not still_downloading(p)
+                and age(p, now) >= SETTLE_S):
+            d = text_digest(p, cache)
+            if d:
+                by_text.setdefault((p.suffix.lower(), d), []).append(p)
+    for group in by_text.values():
+        if len(group) >= 2:
+            binned += bin_group(group, dry, "same text as")
+    if not dry:
+        live = {k: v for k, v in cache.items() if Path(k.split("|")[0]).exists()}
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        TEXT_CACHE.write_text(json.dumps(live))
     return binned
+
+
+def sort_loose(dry: bool, now: float, quiet: bool = False) -> tuple:
+    """File what has settled in ~/Downloads and Documents/. Returns ({folder: count}, files still settling)."""
+    moved, waiting = {}, 0
+    mods = lectern_modules()
+    loose = [p for p in sorted(DL.iterdir())]
+    if (DL / "Documents").is_dir():
+        loose += sorted((DL / "Documents").iterdir())
+    for p in loose:
+        if not p.is_file() or p.is_symlink() or p.name.startswith("."):
+            continue
+        k = kind(p)
+        if not k or still_downloading(p):
+            waiting += bool(k) or p.suffix.lower() in PARTIAL
+            continue
+        if age(p, now) < SETTLE_S:
+            waiting += 1
+            continue
+        if k == "Documents":
+            text = read_text(p)
+            folder = classify(p.name, p.suffix.lower(), text, mods)
+            rel = Path("Documents") / folder
+            name = nicer_name(p, text, folder)
+        else:
+            rel, name = Path(k), p.name
+        dest = free_name(DL / rel / name)
+        if not quiet:
+            print(f"{p.relative_to(DL)} → {dest.relative_to(DL)}")
+        if not dry:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            p.rename(dest)
+            log_move(p, dest)
+        moved[str(rel)] = moved.get(str(rel), 0) + 1
+    return moved, waiting
+
+
+def notify(title: str, body: str):
+    subprocess.run(["notify-send", "-a", "Downloads", "-i", "folder-download-symbolic", title, body], check=False)
+
+
+def summary(moved: dict) -> list:
+    return [f"{n} → {Path(k).name if k.startswith('Documents/Lessons/') else k.removeprefix('Documents/')}"
+            for k, n in sorted(moved.items())]
+
+
+def watch():
+    """Started by the path unit whenever Downloads changes: wait out what's settling, file it, exit."""
+    time.sleep(5)
+    deadline, moved, dupes = time.time() + WATCH_MAX_S, {}, 0
+    while True:
+        now = time.time()
+        if sort_loose(True, now, quiet=True)[0]:      # something's ready: bin copies first, so a filed name wins
+            dupes += bin_dupes(False, now)
+        done, waiting = sort_loose(False, now)
+        for k, n in done.items():
+            moved[k] = moved.get(k, 0) + n
+        if not waiting or time.time() > deadline:
+            break
+        time.sleep(15)
+    if moved or dupes:
+        notify("Downloads filed", " · ".join(summary(moved) + ([f"{dupes} duplicate{'s' * (dupes > 1)} → bin"] if dupes else [])))
+
+
+def undo():
+    try:
+        rows = [json.loads(l) for l in LOG.read_text().splitlines() if l.strip()]
+    except (OSError, ValueError):
+        rows = []
+    if not rows:
+        print("Nothing to undo.")
+        return
+    run = rows[-1]["run"]
+    done = skipped = 0
+    for r in reversed([r for r in rows if r["run"] == run]):
+        src, dst = Path(r["src"]), Path(r["dst"])
+        if dst.exists() and not src.exists():
+            src.parent.mkdir(parents=True, exist_ok=True)
+            dst.rename(src)
+            print(f"{dst.relative_to(DL)} → back to {src.relative_to(DL)}")
+            done += 1
+            d = dst.parent
+            while d not in (DL, DL / "Documents") and d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+                d = d.parent
+        else:
+            skipped += 1
+    LOG.write_text("".join(json.dumps(r) + "\n" for r in rows if r["run"] != run))
+    print(f"Put back {done} file{'s' * (done != 1)}" + (f"; {skipped} had moved again, left alone." if skipped else ".")
+          + " Anything binned is in Files → Trash.")
 
 
 def main():
     dry = "--dry-run" in sys.argv
     force = "--force" in sys.argv
     today = datetime.date.today().isoformat()
+    if not DL.is_dir():
+        return
+    if "--undo" in sys.argv:
+        undo()
+        return
+    if "--watch" in sys.argv:
+        watch()
+        return
     if "--dupes" in sys.argv:
         if DL.is_dir():
             n = bin_dupes(dry, time.time())
@@ -129,31 +414,15 @@ def main():
         return
     if not (dry or force) and STATE.exists() and STATE.read_text().strip() == today:
         return
-    if not DL.is_dir():
-        return
     now = time.time()
-    moved = {f: 0 for f in TYPES}
     binned = []
 
     for f in FOLDERS:
         if not dry:
             (DL / f).mkdir(exist_ok=True)
 
-    for p in sorted(DL.iterdir()):
-        if not p.is_file() or p.is_symlink() or p.name.startswith("."):
-            continue
-        if p.suffix.lower() in PARTIAL or (DL / (p.name + ".crdownload")).exists():
-            continue
-        if now - p.stat().st_mtime < SETTLE_S:
-            continue
-        k = kind(p)
-        if not k:
-            continue
-        dest = free_name(DL / k / p.name)
-        print(f"{p.name} → {k}/{dest.name}")
-        if not dry:
-            p.rename(dest)
-        moved[k] += 1
+    dupes = bin_dupes(dry, now)      # first, so a copy never takes over from the one already filed
+    moved, _ = sort_loose(dry, now)
 
     inst = DL / "Installers"
     if inst.is_dir():
@@ -165,20 +434,25 @@ def main():
                 elif dry:
                     binned.append(p.name)
 
-    dupes = bin_dupes(dry, now)
+    # A crash leaves LibreOffice's lock files behind for good.
+    if not subprocess.run(["pgrep", "-x", "soffice.bin"], capture_output=True).stdout:
+        for p in DL.glob(".~lock.*#"):
+            if now - p.stat().st_mtime > 86400:
+                print(f"{p.name} → bin (stale lock)")
+                if not dry:
+                    subprocess.run(["gio", "trash", "--", str(p)], check=False)
 
     if dry:
         return
     STATE.parent.mkdir(parents=True, exist_ok=True)
     STATE.write_text(today)
-    parts = [f"{n} → {k}" for k, n in moved.items() if n]
+    parts = summary(moved)
     if binned:
         parts.append(f"{len(binned)} old installer{'s' if len(binned) > 1 else ''} → bin")
     if dupes:
         parts.append(f"{dupes} duplicate{'s' if dupes > 1 else ''} → bin")
     if parts:
-        subprocess.run(["notify-send", "-a", "Downloads", "-i", "folder-download-symbolic",
-                        "Downloads tidied", " · ".join(parts)], check=False)
+        notify("Downloads tidied", " · ".join(parts))
 
 
 if __name__ == "__main__":
