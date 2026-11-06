@@ -34,7 +34,8 @@ install_pkgs() {
 
 apply() {
   for p in "${PKGS[@]}"; do pacman -Q "$p" &>/dev/null || { echo "!! $p missing — run: bash $0 install"; exit 1; }; done
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-toolkits
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-toolkits
   mkdir -p "$BK/gtk-3.0" "$BK/gtk-4.0"
   cp -a "$G3"/*.css "$BK/gtk-3.0/"
   cp -a "$G4"/gtk.css "$BK/gtk-4.0/"            # the symlink itself

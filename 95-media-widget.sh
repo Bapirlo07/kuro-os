@@ -14,7 +14,8 @@ DST=~/.local/share/gnome-shell/extensions/$UUID
 LATEST=~/theme-backups/LATEST-MEDIA-WIDGET
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-media-widget
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-media-widget
   mkdir -p "$BK"
   gsettings get org.gnome.shell enabled-extensions  > "$BK/enabled-extensions.txt"
   gsettings get org.gnome.shell disabled-extensions > "$BK/disabled-extensions.txt"

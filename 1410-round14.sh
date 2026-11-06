@@ -19,7 +19,6 @@ LATEST=~/theme-backups/LATEST-ROUND14
 EXT_DIR=~/.local/share/gnome-shell/extensions
 DESK=bapirlo-desk@bapirlo-os
 CC=bapirlo-control-centre@bapirlo-os
-PRESETS=~/.local/share/bapirlo/theme-studio/presets
 STUDIO_DATA=~/.local/share/bapirlo/theme-studio
 EE_DATA=~/.local/share/easyeffects
 UNITS=~/.config/systemd/user
@@ -28,7 +27,8 @@ desk_gs() { gsettings --schemadir "$EXT_DIR/$DESK/schemas" "$@"; }
 
 backup() {
   if [ -e "$LATEST" ]; then echo "backup kept: $(readlink -f "$LATEST")"; return; fi
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round14
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round14
   mkdir -p "$BK/looks"
   cp -a "$EXT_DIR/$DESK" "$EXT_DIR/$CC" "$BK/"
   dconf dump /org/gnome/shell/extensions/bapirlo-desk/ > "$BK/desk.dconf"

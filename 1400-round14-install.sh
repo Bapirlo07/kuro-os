@@ -29,7 +29,8 @@ apply() {
   if [ -s "$LATEST" ] && [ -d "$(cat "$LATEST")" ]; then
     echo "re-run: keeping the first backup -> $(cat "$LATEST")"
   else
-    local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round14-install
+    local BK
+    BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round14-install
     mkdir -p "$BK"
     pacman -Q > "$BK/packages-before.txt"
     cp -a "$LIB/bapirlo-perfd" "$BK/"

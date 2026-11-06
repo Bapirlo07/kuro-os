@@ -30,7 +30,8 @@ apply() {
   if [ -s "$LATEST" ] && [ -d "$(cat "$LATEST")" ]; then
     echo "re-run: keeping the first backup -> $(cat "$LATEST")"
   else
-    local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-hyprland-install
+    local BK
+    BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-hyprland-install
     mkdir -p "$BK"
     pacman -Qq > "$BK/packages-before.txt"
     echo "$BK" > "$LATEST"; echo "backup -> $BK"

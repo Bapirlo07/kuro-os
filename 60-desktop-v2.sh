@@ -14,7 +14,8 @@ d2d() { gsettings --schemadir "$EXT/dash2dock-lite@icedman.github.com/schemas" s
 arc() { gsettings set org.gnome.shell.extensions.arcmenu "$1" "$2"; }
 
 step_backup() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-desktop-v2
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-desktop-v2
   mkdir -p "$BK"
   dconf dump / > "$BK/dconf-full.ini"
   for d in .themes .config/gtk-4.0 .config/gtk-3.0 .config/fastfetch .local/share/org.gnome.Ptyxis .local/share/backgrounds/bapirlo; do

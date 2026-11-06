@@ -21,7 +21,8 @@ HOURS=${SHUFFLE_HOURS:-3}
 
 backup() {
   if [ -e "$LATEST" ]; then echo "backup kept: $(readlink -f "$LATEST")"; return; fi
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round13
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round13
   mkdir -p "$BK/sounds"
   cp -a "$EXT_DIR/$BAR" "$BK/"
   cp -a "$SND"/. "$BK/sounds/"

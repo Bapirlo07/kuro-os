@@ -77,11 +77,12 @@ apply() {
   if [ -s "$LATEST" ] && [ -f "$(cat "$LATEST")/packages-before.txt" ]; then
     echo "re-run: keeping the first backup -> $(cat "$LATEST")"
   else
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round7-install
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round7-install
   mkdir -p "$BK"
   pacman -Q > "$BK/packages-before.txt"
   sudo cp -a /etc/ufw "$BK/etc-ufw"
-  sudo ufw status verbose > "$BK/ufw-status-before.txt" 2>&1 || true
+  sudo ufw status verbose 2>&1 | tee "$BK/ufw-status-before.txt" >/dev/null || true
   sudo cp -a "$TS" "$BK/timeshift.json"
   [ -d /etc/polkit-1/rules.d ] && sudo cp -a /etc/polkit-1/rules.d "$BK/polkit-rules.d"
   sudo test -d /root/.config/rustdesk && sudo cp -a /root/.config/rustdesk "$BK/root-rustdesk"

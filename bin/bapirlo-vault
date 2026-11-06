@@ -47,7 +47,7 @@ unlock() {
     pw=$(ask "Unlock Vault") || exit 1
     if err=$(printf '%s\n' "$pw" | gocryptfs -q -idle "$IDLE" -- "$CIPHER" "$MNT" 2>&1); then
       unset pw
-      note "Vault unlocked" "~/Vault — locks after 15 min idle, on screen lock and on suspend."
+      note "Vault unlocked" "$HOME/Vault — locks after 15 min idle, on screen lock and on suspend."
       gio open "$MNT" 2>/dev/null &
       return 0
     fi

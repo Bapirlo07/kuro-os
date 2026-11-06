@@ -24,14 +24,14 @@ DESKTOP=$APPS/os.bapirlo.Wallpapers.desktop
 NAUT=~/.local/share/nautilus/scripts
 NSCRIPT="$NAUT/Set as wallpaper"
 KB=/org/gnome/settings-daemon/plugins/media-keys
-KEYS=(bapirlo-wallpapers bapirlo-wallpaper-next)
 CONF=~/.config/bapirlo/wallpaper.json
 WSTATE=~/.local/state/bapirlo/wallpaper
 DAYCYCLE=$HERE/bin/bapirlo-daycycle
 DCONF_PATHS=(/org/gnome/desktop/background/ "$KB/")
 
 backup() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round11
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round11
   mkdir -p "$BK"
   gsettings get org.gnome.shell enabled-extensions > "$BK/enabled-extensions.txt"
   backup_dconf "$BK" "${DCONF_PATHS[@]}"

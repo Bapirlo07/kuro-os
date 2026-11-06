@@ -23,7 +23,8 @@ MARK="# bapirlo: starship prompt"
 running() { pgrep -x "$1" >/dev/null 2>&1; }
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-app-themes
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-app-themes
   mkdir -p "$BK"
   for f in "$FISH_CONF" "$STARSHIP" "$CAVA" "$VESK/settings/settings.json" "$SPICE/config-xpui.ini"; do
     [ -f "$f" ] && { mkdir -p "$BK/files$(dirname "$f")"; cp -a "$f" "$BK/files$f"; }

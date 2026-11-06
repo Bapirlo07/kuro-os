@@ -72,7 +72,8 @@ apply() {
   if ! grep -qs '"Before round 8"' /timeshift/snapshots/*/info.json; then
     echo "No Timeshift snapshot \"Before round 8\" yet — run first:  bash $HERE/800-round8-install.sh"; exit 1
   fi
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round8
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round8
   mkdir -p "$BK"/{units,css}
   cp -a "$THEME" "$BK/css/live.css"
   for i in "${!THEME_COPIES[@]}"; do [ -f "${THEME_COPIES[$i]}" ] && cp -a "${THEME_COPIES[$i]}" "$BK/css/copy$i.css"; done

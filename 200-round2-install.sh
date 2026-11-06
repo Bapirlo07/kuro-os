@@ -32,7 +32,8 @@ apply() {
     echo "  sudo timeshift --create --comments \"Before round 2\" --tags O"
     exit 1
   fi
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round2-install
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round2-install
   mkdir -p "$BK"
   pacman -Q > "$BK/packages-before.txt"
   cp -a /etc/hostname /etc/hosts "$BK/"

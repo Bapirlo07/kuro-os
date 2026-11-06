@@ -18,7 +18,8 @@ LATEST=~/theme-backups/LATEST-APP-FOCUS
 OVR="com.google.Chrome.desktop google-chrome.desktop"
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-app-focus
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-app-focus
   mkdir -p "$BK"
   dconf dump /org/gnome/shell/extensions/arcmenu/ > "$BK/arcmenu.ini"
   for f in $OVR; do [ -e "$APPS/$f" ] && cp -a "$APPS/$f" "$BK/$f" || echo "$f" >> "$BK/absent.txt"; done

@@ -25,7 +25,8 @@ MEDIA=bapirlo-media@bapirlo-os
 BAR=bapirlo-bar@bapirlo-os
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-media-topbar
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-media-topbar
   mkdir -p "$BK"
   cp -a "$EXT/$MEDIA" "$BK/$MEDIA"
   cp -a "$EXT/$BAR" "$BK/$BAR"
@@ -36,7 +37,7 @@ apply() {
   echo "$BK" > "$LATEST"; echo "backup -> $BK"
 
   glib-compile-schemas "$HERE/media-widget/$MEDIA/schemas"
-  rm -rf "$EXT/$MEDIA" "$EXT/$BAR"
+  rm -rf "${EXT:?}/$MEDIA" "${EXT:?}/$BAR"
   cp -rL "$HERE/media-widget/$MEDIA" "$EXT/$MEDIA"
   cp -rL "$HERE/bar/$BAR" "$EXT/$BAR"
   rm -rf "$EXT/$MEDIA/test"
@@ -46,7 +47,7 @@ apply() {
 
 restore() {
   local BK; BK=$(cat "$LATEST")
-  rm -rf "$EXT/$MEDIA" "$EXT/$BAR"
+  rm -rf "${EXT:?}/$MEDIA" "${EXT:?}/$BAR"
   cp -a "$BK/$MEDIA" "$EXT/$MEDIA"
   cp -a "$BK/$BAR" "$EXT/$BAR"
   dconf reset -f /org/gnome/shell/extensions/bapirlo-media/

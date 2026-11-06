@@ -15,7 +15,8 @@ DESK=bapirlo-desk@bapirlo-os
 
 backup() {
   if [ -e "$LATEST" ]; then echo "backup kept: $(readlink -f "$LATEST")"; return; fi
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-popout
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-popout
   mkdir -p "$BK"
   cp -a "$EXT_DIR/$DESK" "$BK/"
   ln -sfn "$BK" "$LATEST"; echo "backup -> $BK"

@@ -13,7 +13,10 @@ OUT=${BAPIRLO_REPLAY_DIR:-$HOME/Videos/Replays}
 CONF=${XDG_CONFIG_HOME:-$HOME/.config}/bapirlo/replay.conf
 # defaults (override in ~/.config/bapirlo/replay.conf)
 SECONDS_KEPT=30 FPS=60 QUALITY=high CAPTURE=screen AUDIO=default_output
-[ -f "$CONF" ] && . "$CONF"
+if [ -f "$CONF" ]; then
+  # shellcheck disable=SC1090 # user-controlled settings file
+  . "$CONF"
+fi
 
 case "${1:-}" in
   run)

@@ -27,7 +27,8 @@ KEYS=("org.gnome.mutter dynamic-workspaces"
       "$MK custom-keybindings")
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-ws-actions
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-ws-actions
   mkdir -p "$BK"
   dconf dump / > "$BK/dconf-full.ini"
   backup_keys "$BK" "${KEYS[@]}"

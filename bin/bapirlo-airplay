@@ -30,6 +30,7 @@ HLS=3                   # video casting from the YouTube app (GStreamer playbin 
 # local build with the iPhone pairing-code fix (920-airplay-pin-fix.sh), else the packaged one
 UXPLAY=$HOME/bapirlo-os/tools/uxplay/bin/uxplay
 [ -x "$UXPLAY" ] || UXPLAY=uxplay
+# shellcheck disable=SC1090 # user-controlled settings file
 . "$CONF"
 
 note() { notify-send -a "AirPlay" -i bapirlo-airplay "$@" 2>/dev/null || true; }
@@ -46,14 +47,14 @@ net_check() {
   if nmcli -t -f NAME con show 2>/dev/null | grep -qxF "$HOTSPOT"; then
     # in the background, so the receiver starts anyway (avahi re-announces on the new network)
     ( a=$(notify-send -a "AirPlay" -i bapirlo-airplay -A hotspot="Use iPhone hotspot" \
-          "“$con” blocks screen mirroring" \
+          "'$con' blocks screen mirroring" \
           "Campus and public Wi-Fi keep devices apart. Turn on Personal Hotspot on the iPhone, then switch." 2>/dev/null) || true
       [ "$a" = hotspot ] || exit 0
       if nmcli con up "$HOTSPOT" >/dev/null 2>&1; then note "On the iPhone hotspot" "Screen Mirroring → $NAME"
-      else note "Couldn't join “$HOTSPOT”" "Is Personal Hotspot on? Keep its settings page open on the iPhone."; fi
+      else note "Couldn't join '$HOTSPOT'" "Is Personal Hotspot on? Keep its settings page open on the iPhone."; fi
     ) & disown
   else
-    note "“$con” blocks screen mirroring" "Use home Wi-Fi or the iPhone's Personal Hotspot."
+    note "'$con' blocks screen mirroring" "Use home Wi-Fi or the iPhone's Personal Hotspot."
   fi
 }
 
