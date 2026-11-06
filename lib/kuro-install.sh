@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Kuro OS — safe install helpers for round scripts (sourced). The running shell keeps files open / memory-mapped
 # (gschemas.compiled above all): overwriting one in place crashed the shell twice. Everything here swaps in a
 # finished file with one rename, so the shell only ever sees the old file or the new one, never half of one.
@@ -17,7 +18,7 @@ kuro_schemas() {
   rm -rf "$tmp"
 }
 kuro_sync_ext() {
-  local src=$1 uuid=$2 dst=$KURO_EXT_DIR/$2 f rel
+  local src=$1 dst=$KURO_EXT_DIR/$2 f rel
   mkdir -p "$dst"
   while IFS= read -r -d '' f; do
     rel=${f#"$src"/}

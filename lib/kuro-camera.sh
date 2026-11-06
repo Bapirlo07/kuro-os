@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Kuro camera — shared by bapirlo-gestures and bapirlo-guard (sourced, not run).
 # One daemon (bapirlo-gestures.service) owns the webcam; ~/.config/bapirlo/camera.json says which jobs it does:
 #   {"hands": true|false, "guard": true|false}     (no file = hands on, guard off)

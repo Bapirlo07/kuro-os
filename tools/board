@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# TASKS.md and REVIEW.md are one shared copy: every worktree's files link to ~/bapirlo-os-board (branch "board"), so both
+# agents see a change the moment it's saved, without any merge. Edit them as normal, then record the change:
+#   tools/board "Claude: claim stability-ui"
+set -euo pipefail
+B=$(cd "$(dirname "$(readlink -f "$0")")/../../bapirlo-os-board" && pwd)
+exec 9>"$B/.git-board-lock"
+flock -w 20 9
+git -C "$B" add TASKS.md REVIEW.md
+if git -C "$B" diff --cached --quiet; then echo "nothing new on the board"; exit 0; fi
+git -C "$B" commit -q -m "${1:?say what changed}"
+git -C "$B" log --oneline -1

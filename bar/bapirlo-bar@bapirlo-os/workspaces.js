@@ -284,7 +284,7 @@ class BapirloWorkspaceDots extends Group {
         }
         // flash ember, then shrink away while the neighbours close the gap
         dot.add_style_class_name('removing');
-        hit.width = hit.width;
+        hit.width = hit.width; // eslint-disable-line no-self-assign -- pins the natural width so the ease has a start
         hit.ease({
             opacity: 0, scale_x: 0.2, scale_y: 0.2, width: 0,
             duration: REMOVE_MS,

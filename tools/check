@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Kuro OS check: what must pass before any merge. Run it from a worktree.
+
+  tools/check                  everything, on this worktree
+  tools/check --quick          fast subset on staged files (the pre-commit hook)
+  tools/check --ref BRANCH     everything, on a branch, in a throwaway checkout (never touches that branch)
+  tools/check --full           also load each extension this branch changes in an isolated headless GNOME Shell
+
+Old code carries lint warnings (see TASKS.md), so warnings fail only in files the branch changed against main.
+Errors fail everywhere. Exit 0 = pass.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent
+DEV = Path(os.environ.get("BAPIRLO_DEV", Path.home() / ".local/share/bapirlo-dev"))
+SKIP = re.compile(r"^(src/|tools/(uxplay|realesrgan)|wallpaper/vendor/|build/|node_modules/)")
+PROTECTED = re.compile(r"(limine|grub|fstab|mkinitcpio|/efi/|lightdm|/gdm/|gdm\.conf|plymouth)", re.I)
+failures: list[str] = []
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace", **kw)
+
+
+def git(*a):
+    return run(["git", *a]).stdout
+
+
+def step(name, problems, warn_only=False):
+    label = "warn" if warn_only and problems else ("FAIL" if problems else " ok ")
+    print(f"[{label}] {name}" + (f" ({len(problems)})" if problems else ""))
+    for p in problems[:25]:
+        print(f"       {p}")
+    if len(problems) > 25:
+        print(f"       ... and {len(problems) - 25} more")
+    if problems and not warn_only:
+        failures.append(name)
+
+
+def tool(path, hint):
+    p = DEV / path
+    if p.exists():
+        return str(p)
+    found = shutil.which(Path(path).name)
+    if not found:
+        step(hint, ["not installed: run bash tools/dev-setup.sh"])
+    return found
+
+
+def classify(files):
+    sh, py, js = [], [], []
+    for f in files:
+        if SKIP.match(f) or not os.path.isfile(f) or os.path.islink(f):
+            continue
+        if f.endswith((".js", ".mjs")):
+            js.append(f)
+        elif f.endswith(".py"):
+            py.append(f)
+        elif f.endswith((".sh", ".bash")):
+            sh.append(f)
+        elif "." not in os.path.basename(f) or os.path.basename(f).startswith("kuro"):
+            try:
+                with open(f, "rb") as fh:
+                    head = fh.readline(120)
+            except OSError:
+                continue
+            if head.startswith(b"#!") and b"python" in head:
+                py.append(f)
+            elif head.startswith(b"#!") and re.search(rb"\b(ba)?sh\b", head):
+                sh.append(f)
+    return sh, py, js
+
+
+def check_shell(sh, changed):
+    bad = []
+    for f in sh:
+        r = run(["bash", "-n", f])
+        if r.returncode:
+            bad.append(r.stderr.strip().splitlines()[0])
+    step("shell syntax (bash -n)", bad)
+    sc = tool("venv/bin/shellcheck", "shellcheck")
+    if not sc or not sh:
+        return
+    out = run([sc, "-S", "error", "-f", "gcc", *sh]).stdout.splitlines()
+    step("shellcheck errors", out)
+    mine = [f for f in sh if f in changed]
+    if mine:
+        out = run([sc, "-S", "warning", "-f", "gcc", *mine]).stdout.splitlines()
+        step("shellcheck warnings in changed files", out)
+
+
+def check_python(py, changed):
+    bad = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for f in py:
+            # syntax only: nothing is imported or run, nothing is written next to the source
+            code = "import sys; compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')"
+            r = run([sys.executable, "-I", "-c", code, f], cwd=None, env={**os.environ, "PYTHONPYCACHEPREFIX": tmp})
+            if r.returncode:
+                bad.append(f"{f}: {r.stderr.strip().splitlines()[-1]}")
+    step("python syntax", bad)
+    ruff = tool("venv/bin/ruff", "ruff")
+    if not ruff or not py:
+        return
+    base = [ruff, "check", "--quiet", "--no-cache", "--output-format", "concise", "--force-exclude"]
+    out = run([*base, "--select", "E9,F821,F823,F811", *py]).stdout.splitlines()
+    step("ruff errors (undefined names, syntax)", out)
+    mine = [f for f in py if f in changed]
+    if mine:
+        out = run([*base, "--select", "E9,F", *mine]).stdout.splitlines()
+        step("ruff warnings in changed files", out)
+
+
+def check_js(js):
+    eslint = DEV / "node_modules/.bin/eslint"
+    if not eslint.exists():
+        step("eslint", ["not installed: run bash tools/dev-setup.sh"])
+        return
+    if not js:
+        step("javascript (eslint)", [])
+        return
+    env = {**os.environ, "BAPIRLO_DEV": str(DEV)}
+    r = run([str(eslint), "--no-config-lookup", "-c", str(TOOLS / "eslint.config.mjs"), "--no-warn-ignored",
+             "-f", "json", *js], env=env)
+    try:
+        data = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        step("javascript (eslint)", [(r.stderr or r.stdout).strip()[:300]])
+        return
+    out = [f"{os.path.relpath(d['filePath'])}:{m.get('line')}: {m['message']} [{m.get('ruleId')}]"
+           for d in data for m in d["messages"]]
+    step("javascript (eslint: syntax and real bugs)", out)
+
+
+def shell_major():
+    m = re.search(r"(\d+)", run(["gnome-shell", "--version"]).stdout)
+    return m.group(1) if m else None
+
+
+def check_metadata(files):
+    major = shell_major()
+    bad, seen = [], {}
+    for f in files:
+        if os.path.basename(f) != "metadata.json" or SKIP.match(f) or "/test/" in f or "testhelper" in f:
+            continue
+        try:
+            d = json.load(open(f))
+        except (OSError, ValueError) as e:
+            bad.append(f"{f}: {e}")
+            continue
+        folder = Path(f).parent
+        uuid = d.get("uuid", "")
+        if folder.name != uuid:
+            bad.append(f"{f}: uuid {uuid!r} is not the folder name")
+        if major and major not in [str(v) for v in d.get("shell-version", [])]:
+            bad.append(f"{f}: shell-version {d.get('shell-version')} lacks GNOME {major}")
+        if uuid in seen:
+            bad.append(f"{f}: same uuid as {seen[uuid]}")
+        seen[uuid] = f
+        schema = d.get("settings-schema")
+        if schema and not (folder / "schemas" / f"{schema}.gschema.xml").exists():
+            bad.append(f"{f}: settings-schema {schema} has no .gschema.xml")
+        if not (folder / "extension.js").exists():
+            bad.append(f"{f}: no extension.js")
+    step(f"extension metadata (GNOME {major})", bad)
+
+
+def check_schemas(files):
+    bad = []
+    for d in sorted({str(Path(f).parent) for f in files if f.endswith(".gschema.xml") and not SKIP.match(f)}):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = run(["glib-compile-schemas", "--strict", "--targetdir", tmp, d])
+            if r.returncode:
+                bad.append(f"{d}: {r.stderr.strip()[:200]}")
+    step("settings schemas compile", bad)
+
+
+def run_tests():
+    runner = TOOLS.parent / "tests" / "run-all"
+    if not Path("tests/run-all").exists():
+        step("tests", [], warn_only=True)
+        print("       (this branch has no tests/run-all; using main's)")
+    r = run(["bash", "tests/run-all" if Path("tests/run-all").exists() else str(runner)])
+    step("tests (tests/run-all)", [] if r.returncode == 0 else (r.stdout + r.stderr).strip().splitlines()[-20:])
+
+
+def check_protected(changed):
+    hits = [f for f in changed if PROTECTED.search(f)]
+    step("boot/login files changed: needs the owner's explicit OK", hits, warn_only=True)
+
+
+def changed_files(base):
+    merge_base = run(["git", "merge-base", base, "HEAD"]).stdout.strip()
+    tracked = git("diff", "--name-only", "--diff-filter=ACMR", merge_base or base).splitlines()
+    new = git("ls-files", "--others", "--exclude-standard").splitlines()
+    return merge_base, sorted(set(tracked + new))
+
+
+def full(changed):
+    uuids = set()
+    for meta in git("ls-files", "*metadata.json").splitlines():
+        folder = str(Path(meta).parent)
+        if "/test/" in meta or SKIP.match(meta) or not (Path(folder) / "extension.js").exists():
+            continue
+        # dereference: mpris.js and art.js in one extension are links into another
+        reals = {os.path.relpath(p.resolve()) for p in Path(folder).rglob("*") if p.is_file()}
+        if reals & set(changed):
+            uuids.add(Path(folder).name)
+    bad = []
+    for u in sorted(uuids):
+        r = run([str(TOOLS / "test-ext"), u, "--headless", "--seconds", "8"])
+        print(f"       {u}: {'loaded' if r.returncode == 0 else 'FAILED'}")
+        if r.returncode:
+            bad += [f"{u}: {line}" for line in r.stdout.strip().splitlines()[-6:]]
+    step(f"isolated GNOME Shell load ({len(uuids)} extensions)", bad)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--full", action="store_true")
+    ap.add_argument("--ref")
+    ap.add_argument("--base", default="main")
+    a = ap.parse_args()
+
+    if a.ref:
+        with tempfile.TemporaryDirectory(prefix="kuro-check-") as tmp:
+            co = Path(tmp) / "tree"
+            sha = run(["git", "rev-parse", "--verify", a.ref]).stdout.strip()
+            if not sha:
+                sys.exit(f"no such branch: {a.ref}")
+            subprocess.run(["git", "worktree", "add", "-q", "--detach", str(co), sha], check=True)
+            try:
+                cmd = [sys.argv[0], "--base", a.base] + (["--full"] if a.full else [])
+                code = subprocess.run(cmd, cwd=co).returncode
+                merge = run(["git", "merge-tree", "--write-tree", "--name-only", a.base, sha])
+                print(f"[{' ok ' if merge.returncode == 0 else 'FAIL'}] merges cleanly into {a.base}")
+                if merge.returncode:
+                    print("\n".join("       " + x for x in merge.stdout.splitlines()[1:12]))
+                    code = 1
+                return code
+            finally:
+                subprocess.run(["git", "worktree", "remove", "--force", str(co)], check=False)
+
+    os.chdir(run(["git", "rev-parse", "--show-toplevel"]).stdout.strip() or ".")
+    if a.quick:
+        files = git("diff", "--cached", "--name-only", "--diff-filter=ACMR").splitlines()
+        changed = set(files)
+        print(f"check --quick: {len(files)} staged files")
+        sh, py, js = classify(files)
+        check_shell(sh, changed)
+        check_python(py, changed)
+        check_js(js)
+        check_metadata(files)
+        check_schemas(files)
+    else:
+        base_sha, changed_list = changed_files(a.base)
+        changed = set(changed_list)
+        branch = git("branch", "--show-current").strip() or "(detached)"
+        print(f"check on {branch} @ {git('rev-parse', '--short', 'HEAD').strip()}: {len(changed)} files changed against {a.base}")
+        files = sorted(set(git("ls-files").splitlines()) | changed)
+        sh, py, js = classify(files)
+        check_shell(sh, changed)
+        check_python(py, changed)
+        check_js(js)
+        check_metadata(files)
+        check_schemas(files)
+        r = run([str(TOOLS / "secret-scan"), f"{base_sha}...HEAD"] if base_sha else ["true"])
+        step("secrets and personal data in the branch", r.stdout.strip().splitlines() if r.returncode else [])
+        check_protected(changed_list)
+        run_tests()
+        if a.full:
+            full(changed)
+    print("RESULT: " + (f"FAILED ({', '.join(failures)})" if failures else "passed"))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

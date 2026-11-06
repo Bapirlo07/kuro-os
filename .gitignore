@@ -67,3 +67,23 @@ tools/uxplay-src/
 /round*/backup/
 /round17/test/r18-backup/
 *.bak
+
+# --- tool caches and build output (two agents share this repo: never commit these)
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.eslintcache
+node_modules/
+.venv/
+venv/
+*.egg-info/
+dist/
+*.swp
+*~
+.DS_Store
+# agent-local state
+.claude/settings.local.json
+.codex/
+
+# the scanner itself, not a secret
+!tools/secret-scan

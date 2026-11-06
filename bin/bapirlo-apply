@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""bapirlo-apply: the ONLY way a change goes live. Run it yourself, in a terminal: it needs you for sudo.
+
+  bapirlo-apply BRANCH          merge an approved branch into main and put it live
+  bapirlo-apply --dry-run BRANCH   every check, no snapshot, no merge, nothing live
+  bapirlo-apply --verify        after logging out and in: check the new code really loaded clean
+  bapirlo-apply --rollback      undo the last apply
+  bapirlo-apply --status        what's pending
+
+Order: one apply at a time (lock) -> no package manager running -> checks on the merged result in a throwaway
+checkout -> load changed extensions in an isolated GNOME Shell -> Timeshift snapshot -> merge -> install changed
+extensions -> reload them -> watch the GNOME Shell log. Anything failing after the merge rolls everything back.
+
+The merge lives in here because ~/bapirlo-os IS the running system (the bin/ links, services and apps point into it):
+a plain `git merge` would be live before there is a snapshot.
+
+GNOME Shell keeps an extension's JavaScript until you log out, so a reload only proves CSS and files: new JS first
+runs at the next login. That is what --verify is for. It rolls back too.
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HOME = Path.home()
+REPO = HOME / "bapirlo-os"
+TOOLS = REPO / "tools"
+EXT_DIR = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share")) / "gnome-shell/extensions"
+STATE = HOME / ".local/state/bapirlo/apply"
+PENDING = STATE / "pending.json"
+BACKUPS = HOME / "theme-backups"
+BUSY = ["pacman", "paru", "yay", "pamac", "pamac-daemon", "makepkg", "timeshift"]
+LOCK_FILES = ["/var/lib/pacman/db.lck"]
+ERR = re.compile(r"JS ERROR|TypeError|ReferenceError|SyntaxError|Extension .* had error|Gjs-CRITICAL|SIGSEGV|segfault")
+SETTLE_SECONDS = 10
+
+
+def say(msg):
+    print(f"== {msg}", flush=True)
+
+
+def die(msg):
+    print(f"✘ {msg}", file=sys.stderr, flush=True)
+    sys.exit(1)
+
+
+def sh(*cmd, check=True, cwd=REPO, quiet=True):
+    r = subprocess.run(cmd, cwd=cwd, text=True, errors="replace", capture_output=quiet)
+    if check and r.returncode:
+        die(f"{' '.join(map(str, cmd))} failed:\n{(r.stdout or '') + (r.stderr or '')}")
+    return (r.stdout or "").strip() if quiet else ""
+
+
+def git(*a, check=True, cwd=REPO):
+    return sh("git", *a, check=check, cwd=cwd)
+
+
+def package_manager_busy():
+    found = [f for f in LOCK_FILES if os.path.exists(f)]
+    for name in BUSY:
+        if subprocess.run(["pgrep", "-x", name], capture_output=True).returncode == 0:
+            found.append(name)
+    return found
+
+
+def shell_pid():
+    out = subprocess.run(["pgrep", "-xa", "gnome-shell"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if "--headless" not in line and "--devkit" not in line:
+            return line.split()[0]
+    return ""
+
+
+def journal(*args):
+    return subprocess.run(["journalctl", "--user", "--no-pager", "-o", "cat", "_COMM=gnome-shell", *args],
+                          capture_output=True, text=True, errors="replace").stdout
+
+
+def cursor():
+    out = subprocess.run(["journalctl", "--user", "-n", "1", "--show-cursor", "--no-pager", "-o", "cat"],
+                         capture_output=True, text=True).stdout
+    m = re.search(r"-- cursor: (\S+)", out)
+    return m.group(1) if m else ""
+
+
+def normal(line):
+    """The same error at another time or address is the same error."""
+    return re.sub(r"0x[0-9a-f]+|\d+", "#", line).strip()
+
+
+def known_errors():
+    """Errors this session has already been logging: 'new' means not among these."""
+    return sorted({normal(x) for x in journal("--since", "-6h").splitlines() if ERR.search(x)})
+
+
+def new_errors(since, known):
+    args = ["--after-cursor", since] if since else ["--since", "-2min"]
+    seen = set(known)
+    return [x for x in journal(*args).splitlines() if ERR.search(x) and normal(x) not in seen]
+
+
+def extensions_touched(changed, root):
+    """Every extension folder holding a changed file. Follows links: mpris.js in one is a link into another."""
+    found = {}
+    changed = set(changed)
+    for meta in git("ls-files", "*metadata.json", cwd=root).splitlines():
+        folder = root / Path(meta).parent
+        if "/test/" in meta or not (folder / "extension.js").exists():
+            continue
+        for p in folder.rglob("*"):
+            if p.is_file() and str(p.resolve().relative_to(root.resolve())) in changed:
+                found[folder.name] = str(folder.relative_to(root))
+                break
+    return found
+
+
+def uses_js(uuid_dir, changed, root):
+    folder = root / uuid_dir
+    return any(p.suffix == ".js" and str(p.resolve().relative_to(root.resolve())) in changed for p in folder.rglob("*"))
+
+
+def ext_state(uuid):
+    out = subprocess.run(["gnome-extensions", "info", uuid], capture_output=True, text=True).stdout
+    m = re.search(r"State:\s*(\S+)", out)
+    return m.group(1) if m else "MISSING"
+
+
+def enabled_extensions():
+    out = subprocess.run(["gsettings", "get", "org.gnome.shell", "enabled-extensions"], capture_output=True, text=True).stdout
+    return re.findall(r"'([^']+)'", out)
+
+
+def put(src, dst):
+    """One rename: the running shell sees the old file or the new one, never half of one."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".kuro-new")
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def install_ext(src, uuid):
+    dst = EXT_DIR / uuid
+    wanted = set()
+    for p in src.rglob("*"):
+        if p.is_file() and "__pycache__" not in p.parts and p.name != "gschemas.compiled" and not p.name.endswith(".bak"):
+            rel = p.relative_to(src)
+            wanted.add(rel)
+            put(p, dst / rel)
+    for p in sorted(dst.rglob("*"), reverse=True):
+        rel = p.relative_to(dst)
+        if p.is_file() and rel not in wanted and p.name != "gschemas.compiled":
+            p.unlink()
+    if (dst / "schemas").is_dir():
+        with tempfile.TemporaryDirectory() as tmp:
+            for x in (dst / "schemas").glob("*.gschema.xml"):
+                shutil.copy2(x, tmp)
+            sh("glib-compile-schemas", "--strict", tmp, cwd=HOME)
+            compiled = Path(tmp) / "gschemas.compiled"
+            if compiled.exists():
+                put(compiled, dst / "schemas/gschemas.compiled")
+
+
+def reload_ext(uuid):
+    if uuid in enabled_extensions() and ext_state(uuid) != "MISSING":
+        subprocess.run(["gnome-extensions", "disable", uuid], capture_output=True)
+        time.sleep(0.5)
+        subprocess.run(["gnome-extensions", "enable", uuid], capture_output=True)
+
+
+def restore_exts(backup):
+    for d in Path(backup).iterdir():
+        if d.is_dir():
+            install_ext(d, d.name)
+            reload_ext(d.name)
+    gone = Path(backup) / "not-installed-before.json"
+    if gone.exists():
+        for uuid in json.loads(gone.read_text()):
+            shutil.rmtree(EXT_DIR / uuid, ignore_errors=True)
+
+
+def rollback(info, why):
+    say(f"ROLLING BACK: {why}")
+    head = git("rev-parse", "HEAD")
+    if head != info["pre"]:
+        git("update-ref", f"refs/bapirlo/rolled-back/{int(time.time())}", head)
+        if git("status", "--porcelain"):
+            print("!! ~/bapirlo-os has uncommitted changes: saving them in a stash first")
+            git("stash", "push", "-u", "-m", "bapirlo-apply rollback")
+        git("reset", "--hard", info["pre"])
+    restore_exts(info["backup"])
+    PENDING.unlink(missing_ok=True)
+    print(f"main is back at {info['pre'][:8]} and the extensions are restored.")
+    if info.get("js"):
+        print("Log out and in so GNOME Shell drops the bad code.")
+    print(f"Last resort: Timeshift snapshot '{info.get('snapshot', '')}'.")
+
+
+def check_logs(info, since, known):
+    problems = []
+    for uuid in info["uuids"]:
+        if uuid in enabled_extensions():
+            st = ext_state(uuid)
+            if st not in ("ACTIVE", "ENABLED"):
+                problems.append(f"{uuid} is {st}")
+    problems += new_errors(since, known)
+    return problems
+
+
+def apply(branch, dry):
+    if not sys.stdin.isatty():
+        die("run this yourself in a terminal: it needs you to confirm and to type your sudo password.")
+    if git("rev-parse", "--show-toplevel") != str(REPO):
+        die(f"expected the repo at {REPO}")
+    if git("branch", "--show-current") != "main":
+        die("~/bapirlo-os must be on main")
+    if git("status", "--porcelain"):
+        die("~/bapirlo-os has uncommitted changes: main must be clean")
+    if PENDING.exists():
+        die("the last apply isn't verified yet: log out and in, then bapirlo-apply --verify (or --rollback)")
+    if git("rev-parse", "--verify", "--quiet", f"{branch}^{{commit}}", check=False) == "":
+        die(f"no branch {branch}")
+    if subprocess.run(["git", "merge-base", "--is-ancestor", branch, "main"], cwd=REPO).returncode == 0:
+        die(f"{branch} is already in main")
+    busy = package_manager_busy()
+    if busy:
+        die(f"a package manager is running or locked: {', '.join(busy)}. Try again when it finishes.")
+
+    pre = git("rev-parse", "main")
+    with tempfile.TemporaryDirectory(prefix="kuro-apply-") as tmp:
+        co = Path(tmp) / "merged"
+        git("worktree", "add", "-q", "--detach", str(co), pre)
+        try:
+            say(f"merging {branch} in a throwaway checkout")
+            r = subprocess.run(["git", "merge", "--no-ff", "--no-edit", "-m", f"Merge {branch}", branch], cwd=co,
+                               capture_output=True, text=True)
+            if r.returncode:
+                die(f"{branch} doesn't merge cleanly:\n{r.stdout}{r.stderr}")
+            merged = git("rev-parse", "HEAD", cwd=co)
+            changed = git("diff", "--name-only", pre, merged, cwd=co).splitlines()
+            touched = extensions_touched(changed, co)
+            js = [u for u, d in touched.items() if uses_js(d, changed, co)]
+            say(f"{len(changed)} files, extensions: {', '.join(touched) or 'none'}")
+            say("tools/check on the merged result")
+            if subprocess.run([str(co / "tools/check"), "--base", pre], cwd=co).returncode:
+                die("check failed: nothing was changed")
+            for uuid in touched:
+                say(f"loading {uuid} in an isolated GNOME Shell")
+                if subprocess.run([str(co / "tools/test-ext"), uuid, "--headless", "--seconds", "6"], cwd=co).returncode:
+                    die(f"{uuid} fails in the isolated shell: nothing was changed")
+            scripts = [f for f in changed if re.fullmatch(r"\d+-[^/]+\.sh", f)]
+            sudo_scripts = [f for f in changed if f.endswith((".sh",)) and re.search(r"limine|grub|gdm|lightdm|plymouth|fstab", f)]
+            if sudo_scripts:
+                print(f"!! touches boot/login files: {', '.join(sudo_scripts)} (they are NOT run by this script)")
+            if dry:
+                print(f"DRY RUN passed: {branch} would change {len(changed)} files. Nothing was changed.")
+                return 0
+            answer = input(f"Put {branch} live? Type its name to confirm: ").strip()
+            if answer != branch:
+                die("not confirmed: nothing was changed")
+
+            busy = package_manager_busy()
+            if busy:
+                die(f"a package manager started meanwhile: {', '.join(busy)}: nothing was changed")
+            say("Timeshift snapshot (needs your password)")
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            comment = f"bapirlo-apply {branch} {stamp}"
+            if subprocess.run(["sudo", "timeshift", "--create", "--comments", comment, "--tags", "O"]).returncode:
+                die("no snapshot, so no change: nothing was changed")
+
+            backup = BACKUPS / f"{stamp}-apply"
+            backup.mkdir(parents=True)
+            absent = []
+            for uuid in touched:
+                if (EXT_DIR / uuid).exists():
+                    shutil.copytree(EXT_DIR / uuid, backup / uuid, symlinks=False)
+                else:
+                    absent.append(uuid)
+            (backup / "not-installed-before.json").write_text(json.dumps(absent))
+            info = {"branch": branch, "pre": pre, "merged": merged, "backup": str(backup), "uuids": list(touched),
+                    "js": js, "snapshot": comment, "time": time.time(), "known": known_errors(), "shell": shell_pid()}
+            since = cursor()
+            STATE.mkdir(parents=True, exist_ok=True)
+            PENDING.write_text(json.dumps(info))
+
+            try:
+                say("merging into main")
+                git("merge", "--ff-only", merged)
+                new = [u for u in touched if u in absent]
+                for uuid, rel in touched.items():
+                    if uuid in new:
+                        continue
+                    say(f"installing {uuid}")
+                    install_ext(REPO / rel, uuid)
+                    reload_ext(uuid)
+                if new:
+                    print(f"!! new extensions, not installed by this script: {', '.join(new)}. Use their round script.")
+                say(f"watching the GNOME Shell log for {SETTLE_SECONDS} s")
+                time.sleep(SETTLE_SECONDS)
+                problems = check_logs(info, since, info["known"])
+                if shell_pid() != info["shell"]:
+                    problems.append("GNOME Shell restarted during the apply")
+            except (OSError, subprocess.SubprocessError, SystemExit) as e:
+                problems = [f"apply step failed: {e}"]
+            if problems:
+                for p in problems[:15]:
+                    print(f"   {p}")
+                rollback(info, "problems after the change")
+                return 1
+            if scripts:
+                print(f"Round scripts changed, NOT run: {', '.join(scripts)}")
+            if js:
+                print(f"\nFiles are live. New JavaScript ({', '.join(js)}) runs from the next login:")
+                print("  log out and in, then: bapirlo-apply --verify")
+            else:
+                PENDING.unlink(missing_ok=True)
+                print("\nLive and clean.")
+            return 0
+        finally:
+            subprocess.run(["git", "worktree", "remove", "--force", str(co)], cwd=REPO, check=False)
+
+
+def verify():
+    if not PENDING.exists():
+        print("Nothing to verify.")
+        return 0
+    info = json.loads(PENDING.read_text())
+    pid = shell_pid()
+    if pid == info.get("shell"):
+        die("still the same GNOME Shell as before the apply: log out and in first")
+    say(f"checking this login for {info['branch']}")
+    problems = []
+    for uuid in info["uuids"]:
+        if uuid in enabled_extensions():
+            st = ext_state(uuid)
+            if st != "ACTIVE":
+                problems.append(f"{uuid} is {st}")
+    ticks = subprocess.run(["ps", "-o", "etimes=", "-p", pid], capture_output=True, text=True).stdout.strip()
+    since = f"-{int(ticks or 300) + 5}s"
+    seen = set(info["known"])
+    problems += [x for x in journal("--since", since).splitlines() if ERR.search(x) and normal(x) not in seen]
+    if problems:
+        for p in problems[:15]:
+            print(f"   {p}")
+        rollback(info, "problems after logging in")
+        return 1
+    PENDING.unlink(missing_ok=True)
+    print(f"✓ {info['branch']} is live and this login is clean. ({ticks} s of log checked)")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("branch", nargs="?")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--rollback", action="store_true")
+    ap.add_argument("--status", action="store_true")
+    a = ap.parse_args()
+
+    if a.status:
+        print(PENDING.read_text() if PENDING.exists() else "Nothing pending.")
+        return 0
+    STATE.mkdir(parents=True, exist_ok=True)
+    lock = open(STATE / "lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        die("another bapirlo-apply is running")
+    if a.verify:
+        return verify()
+    if a.rollback:
+        if not PENDING.exists():
+            die("nothing pending to roll back. An older apply: use its Timeshift snapshot, or git revert on a branch.")
+        rollback(json.loads(PENDING.read_text()), "you asked")
+        return 0
+    if not a.branch:
+        ap.print_help()
+        return 2
+    return apply(a.branch, a.dry_run)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

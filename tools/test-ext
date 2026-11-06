@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Run one extension from THIS worktree in a separate GNOME Shell, so a bug can't freeze the real desktop.
+# Own D-Bus, dconf, XDG folders, HOME and (headless) runtime dir: it can't reach your session, settings or services.
+#   tools/test-ext UUID                 a window on your desktop (mutter-devkit); close it to finish
+#   tools/test-ext UUID --headless      no window: load it, report state and errors, exit 0 if fine
+#   ... --seconds N    how long to watch (headless, default 10)    --with UUID2  load another extension too
+#   ... --keep         leave the shell running (headless) and print how to drive it
+set -uo pipefail
+UUID=${1:?usage: tools/test-ext UUID [--headless] [--seconds N] [--with UUID2] [--keep]}; shift
+HEADLESS=0 SECONDS_WATCH=10 KEEP=0 WITH=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --headless) HEADLESS=1 ;;
+    --seconds) SECONDS_WATCH=$2; shift ;;
+    --with) WITH+=("$2"); shift ;;
+    --keep) KEEP=1 ;;
+    *) echo "unknown option $1"; exit 2 ;;
+  esac; shift
+done
+TOP=$(git rev-parse --show-toplevel)
+REAL_HOME=$HOME
+T=$(mktemp -d "${TMPDIR:-/tmp}/kuro-test-XXXXXX")
+cleanup() {  # the test session's whole process group, then the temp mounts its services made
+  [ -n "${PID:-}" ] && pkill -TERM -s "$PID" 2>/dev/null
+  sleep 1
+  [ -n "${PID:-}" ] && pkill -KILL -s "$PID" 2>/dev/null
+  for m in "$T/run/doc" "$T/run/gvfs"; do [ -d "$m" ] && fusermount3 -uz "$m" 2>/dev/null; done
+  rm -rf "$T" 2>/dev/null
+}
+[ "$KEEP" = 1 ] || trap cleanup EXIT
+E=$T/data/gnome-shell/extensions
+mkdir -p "$E" "$T"/{config,cache,state,home,run}
+chmod 700 "$T/run"
+LIST=""
+for u in "$UUID" ${WITH[@]+"${WITH[@]}"}; do
+  src=$(git -C "$TOP" ls-files "*$u/metadata.json" | grep -v /test/ | head -1)
+  if [ -n "$src" ]; then src=$TOP/$(dirname "$src")
+  else src=$REAL_HOME/.local/share/gnome-shell/extensions/$u; fi
+  [ -d "$src" ] || { echo "no extension $u"; exit 2; }
+  cp -rL "$src" "$E/$u"
+  [ -d "$E/$u/schemas" ] && glib-compile-schemas "$E/$u/schemas" 2>/dev/null
+  LIST="$LIST\"$u\", "
+done
+HELPER=$TOP/media-widget/test/testhelper@bapirlo-os
+cp -rL "$HELPER" "$E/"
+ln -s "$REAL_HOME/.local/share/fonts" "$T/data/fonts" 2>/dev/null
+LIST="[$LIST\"testhelper@bapirlo-os\"]"
+SOCK=kuro-test-$$
+{
+  echo "export XDG_CONFIG_HOME=$T/config XDG_DATA_HOME=$T/data XDG_CACHE_HOME=$T/cache XDG_STATE_HOME=$T/state HOME=$T/home"
+  echo "export GSETTINGS_BACKEND=dconf PULSE_SERVER=unix:/nonexistent"
+  [ "$HEADLESS" = 1 ] && echo "export XDG_RUNTIME_DIR=$T/run"
+} > "$T/vars"
+. "$T/vars"
+if [ "$HEADLESS" = 1 ]; then ARGS=(--headless --wayland --no-x11 --wayland-display "$SOCK" --virtual-monitor 1920x1080)
+else ARGS=(--devkit --no-x11 --wayland-display "$SOCK"); fi
+cat > "$T/inner" <<IN
+set -e
+gsettings set org.gnome.shell enabled-extensions '$LIST'
+gsettings set org.gnome.shell disable-user-extensions false
+gsettings set org.gnome.shell welcome-dialog-last-shown-version 999
+echo "DBUS_SESSION_BUS_ADDRESS=\$DBUS_SESSION_BUS_ADDRESS" > '$T/env'
+exec gnome-shell ${ARGS[*]} > '$T/shell.log' 2>&1
+IN
+setsid dbus-run-session -- bash "$T/inner" > "$T/bus.log" 2>&1 &
+PID=$!
+if [ "$HEADLESS" = 0 ]; then
+  echo "Test window running. Log: $T/shell.log  (close the window to finish)"
+  wait "$PID"; RC=$?
+  grep -E "JS ERROR|$UUID|TypeError|ReferenceError" "$T/shell.log" | grep -v "downloading update" | tail -20
+  exit "$RC"
+fi
+ev() { DBUS_SESSION_BUS_ADDRESS=$(sed 's/^[^=]*=//' "$T/env") gdbus call --session -d org.bapirlo.Test -o /org/bapirlo/Test -m org.bapirlo.Test.Eval "$1" 2>/dev/null; }
+for _ in $(seq 80); do [ -f "$T/env" ] && ev 'return 1' | grep -q 1 && break; kill -0 "$PID" 2>/dev/null || break; sleep 0.25; done
+sleep "$SECONDS_WATCH"
+if ! kill -0 "$PID" 2>/dev/null; then echo "✘ the test shell died"; tail -15 "$T/shell.log"; exit 1; fi
+STATE=$(ev "const e = Main.extensionManager.lookup('$UUID'); return [e?.state ?? -1, String(e?.error ?? '')]")
+echo "state: $STATE  (1 = active)"
+ERR=$(grep -E "JS ERROR|TypeError|ReferenceError|SyntaxError" "$T/shell.log" | grep -E "${UUID%%@*}|$UUID" | head -10)
+[ -n "$ERR" ] && { echo "✘ errors:"; echo "$ERR"; }
+if [ "$KEEP" = 1 ]; then echo "still running. T=$T  drive with: T=$T bash media-widget/test/drive.sh eval 'JS'"; trap - EXIT; fi
+case $STATE in *"[1,"*) ok=1 ;; *) ok=0 ;; esac
+[ "$ok" = 1 ] && [ -z "$ERR" ] && { echo "✓ $UUID loaded clean"; exit 0; }
+exit 1

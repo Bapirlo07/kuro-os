@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Every fast test: no GNOME session, no real state. Add new test files here. Called by tools/check.
+set -u
+cd "$(git rev-parse --show-toplevel)" || exit 1
+fail=0
+t() { echo "== $*"; "$@" > /tmp/kuro-test.$$ 2>&1 || { tail -15 /tmp/kuro-test.$$; fail=1; }; rm -f /tmp/kuro-test.$$; }
+t gjs -m round36/test/core-test.js
+t node round23/test/totask-test.mjs
+exit $fail
