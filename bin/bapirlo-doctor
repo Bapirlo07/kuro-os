@@ -28,7 +28,7 @@ import sys
 import time
 
 HOME = os.path.expanduser("~")
-OS_DIR = os.path.join(HOME, "bapirlo-os")
+OS_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 STATE = os.path.join(os.environ.get("XDG_STATE_HOME", HOME + "/.local/state"), "bapirlo")
 EXT_DIRS = [os.path.join(os.environ.get("XDG_DATA_HOME", HOME + "/.local/share"), "gnome-shell/extensions"),
             "/usr/share/gnome-shell/extensions"]
@@ -67,7 +67,8 @@ def ext_meta(uuid):
         p = os.path.join(d, uuid, "metadata.json")
         if os.path.isfile(p):
             try:
-                return json.load(open(p)), d.startswith("/usr")
+                with open(p) as f:
+                    return json.load(f), d.startswith("/usr")
             except (OSError, ValueError):
                 return {}, d.startswith("/usr")
     return None, False
@@ -83,7 +84,6 @@ def ext_state(uuid):
     if _EXT_STATES is None:
         _EXT_STATES = {}
         try:
-            import gi
             from gi.repository import Gio
             bus = Gio.bus_get_sync(Gio.BusType.SESSION)
             exts = bus.call_sync("org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell.Extensions", "ListExtensions",
@@ -239,8 +239,15 @@ def check_windows(rep):
     tool = "/usr/local/bin/bapirlo-windows"
     if not os.access(tool, os.X_OK):
         return
-    m = re.search(r"^UUID=([0-9A-Fa-f-]+)", open(tool).read(), re.M)
+    try:
+        with open(tool) as f:
+            contents = f.read()
+    except OSError as e:
+        rep.problem("Windows", f"can't read {tool}: {e.strerror or e}")
+        return
+    m = re.search(r"^UUID=([0-9A-Fa-f-]+)\s*$", contents, re.M)
     if not m:
+        rep.problem("Windows", "the Windows drive configuration has no valid UUID")
         return
     uuid = m.group(1)
     _, mp = run("findmnt", "-nro", "TARGET", "-S", f"UUID={uuid}")
@@ -369,7 +376,7 @@ def main():
         try:
             check(rep)
         except Exception as e:  # a broken check must not hide the others
-            rep.info("Doctor", f"a check failed to run: {e}")
+            rep.problem("Doctor", f"a health check failed to run: {e}")
 
     if "--json" in args:
         json.dump([dict(level=a, section=b, message=c) for a, b, c in rep.items], sys.stdout, indent=1)
