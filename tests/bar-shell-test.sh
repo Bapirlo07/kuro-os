@@ -33,10 +33,10 @@ if(v[0]){const t=v[0].text;await trial('vitals: 9% to 100%',v[0],['9%','100%']);
 return res" | say
 DBUS_SESSION_BUS_ADDRESS=$BUS setsid python3 media-widget/test/fake-player.py kurotest > "$T/pl.log" 2>&1 < /dev/null & PL=$!; sleep 2
 ev "$PRE const a=snap(); const q=globalThis[Symbol.for('kuro.mpris.shared')].manager.active; ok(!!q,'song playing'); q.next(); await sleep(500); ok(!diff(a,snap(),/bmb-title/).length,'skip: nothing moves '+diff(a,snap(),/bmb-title/).join(' '));
-q.next(); await sleep(500); ok(!diff(a,snap(),/bmb-title/).length,'skip to a long title: nothing moves');
+q.next(); await sleep(500); ok(!diff(a,snap(),/bmb-title/).length,'skip to a long title: nothing moves '+diff(a,snap(),/bmb-title/).join(' '));
 let restyled=0; const btn=p.statusArea['bapirlo-media']; const id=btn.connect('notify::style-class',()=>restyled++);
 const caps=walk(p).filter(c=>/bapirlo-capsule/.test(c.style_class??'')); const first=caps.flatMap(c=>c.get_children()); const ids=first.map(c=>[c,c.connect('notify::style-class',()=>restyled++)]);
-q.playPause(); await sleep(400); const pa=restyled; q.playPause(); await sleep(400); ok(!diff(a,snap(),/bmb-title/).length,'pause and play: nothing moves');
+q.playPause(); await sleep(400); const pa=restyled; q.playPause(); await sleep(400); ok(!diff(a,snap(),/bmb-title/).length,'pause and play: nothing moves '+diff(a,snap(),/bmb-title/).join(' '));
 const ext=Main.extensionManager.lookup('$A').stateObj; const before=restyled; for(let i=0;i<20;i++) ext._layout._syncCapsules(); await sleep(50); ok(restyled===before,'capsule sync restyles nothing that did not change');
 btn.disconnect(id); ids.forEach(([c,i])=>c.disconnect(i));
 const c0=snap(); Main.osdWindowManager.showAll(null,'x',0.5,1); await sleep(500); ok(!diff(c0,snap()).length,'island pops up: nothing moves'); return res" | say
