@@ -1,6 +1,6 @@
 /* Kuro Control Centre — Kuro tokens (same as the shell theme):
    surface rgba(22,16,21,.97) + 1px hairline rgba(225,29,46,.28), radius surface 16 / tile 14 / chip 8
-   accent #E11D2E · ember #FF4655 · paper #F2E9EC · Inter. Text ≥ 0.70 alpha on tiles (readable without hover). */
+   accent #E11D2E · ember #FF4655 · paper #F2E9EC · Inter. Text ≥ 0.66 alpha on tiles (readable without hover). */
 
 .bcc-menu .popup-menu-content.bcc-box { padding: 14px; width: 372px; spacing: 12px; }
 .bcc-main { spacing: 12px; }
@@ -36,7 +36,7 @@
 
 .bcc-title { font-family: "Inter", sans-serif; font-weight: 600; font-size: 10.5pt; color: #F2E9EC; }
 .bcc-small .bcc-title { text-align: center; font-size: 9pt; font-weight: 500; color: rgba(242, 233, 236, 0.86); }
-.bcc-subtitle { font-family: "Inter", sans-serif; font-size: 9pt; color: rgba(242, 233, 236, 0.70); }
+.bcc-subtitle { font-family: "Inter", sans-serif; font-size: 9pt; color: rgba(242, 233, 236, 0.76); }
 
 /* active: crimson circle + soft red glow, tile picks up a faint wash */
 .bcc-tile:checked { background-color: rgba(225, 29, 46, 0.14); border-color: rgba(225, 29, 46, 0.40); }
@@ -47,7 +47,7 @@
 .bcc-tile:checked .bcc-icon { color: #ffffff; }
 .bcc-tile:checked .bcc-subtitle { color: rgba(255, 220, 224, 0.86); }
 .bcc-tile:insensitive { background-color: rgba(242, 233, 236, 0.03); }
-.bcc-tile:insensitive .bcc-title, .bcc-tile:insensitive .bcc-subtitle, .bcc-tile:insensitive .bcc-icon { color: rgba(242, 233, 236, 0.55); }
+.bcc-tile:insensitive .bcc-title, .bcc-tile:insensitive .bcc-subtitle, .bcc-tile:insensitive .bcc-icon { color: rgba(242, 233, 236, 0.66); }
 
 /* recording: pulsing is avoided (no animation loop) — solid ember ring instead */
 .bcc-recording:checked .bcc-icon-circle { background-color: #FF4655; box-shadow: 0 0 0 3px rgba(255, 70, 85, 0.35); }
@@ -127,7 +127,7 @@
 .bcc-row-icon { icon-size: 16px; color: #F2E9EC; }
 .bcc-row-label { font-family: "Inter", sans-serif; font-size: 10.5pt; color: #F2E9EC; }
 .bcc-row-tick { icon-size: 16px; color: #FF4655; }
-.bcc-note { font-family: "Inter", sans-serif; font-size: 9pt; color: rgba(242, 233, 236, 0.72); padding: 4px 10px; }
+.bcc-note { font-family: "Inter", sans-serif; font-size: 9pt; color: rgba(242, 233, 236, 0.78); padding: 4px 10px; }
 .bcc-kv { padding: 6px 10px; }
 .bcc-kv-key { font-family: "Inter", sans-serif; font-size: 10pt; color: rgba(242, 233, 236, 0.75); }
 .bcc-kv-val { font-family: "Inter", sans-serif; font-size: 10pt; font-weight: 600; color: #F2E9EC; }
@@ -163,3 +163,18 @@
 .bcc-mix-col { spacing: 2px; }
 .bcc-mix-name { font-family: "Inter", sans-serif; font-size: 10pt; color: #F2E9EC; }
 .bcc-mix-value { font-family: "Inter", sans-serif; font-size: 9pt; color: rgba(242, 233, 236, 0.72); }
+
+/* ------------------------------------------------------------ failures: a clear line, not a hang */
+.bcc-error {
+  font-family: "Inter", sans-serif;
+  font-size: 9.5pt;
+  font-weight: 600;
+  color: #FFE3E6;
+  background-color: rgba(225, 29, 46, 0.32);
+  border: 1px solid rgba(255, 70, 85, 0.55);
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+
+/* keyboard focus is visible on everything you can reach with Tab */
+.bcc-row:focus, .bcc-round:focus, .bcc-pill:focus, .bcc-chip:focus { box-shadow: inset 0 0 0 2px rgba(255, 70, 85, 0.75); }
