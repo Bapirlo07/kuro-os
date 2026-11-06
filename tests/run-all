@@ -7,4 +7,5 @@ t() { echo "== $*"; "$@" > /tmp/kuro-test.$$ 2>&1 || { tail -15 /tmp/kuro-test.$
 t gjs -m round36/test/core-test.js
 t node round23/test/totask-test.mjs
 t gjs -m tests/cc-sys-test.js
+t bash tests/lock-test.sh
 exit $fail
