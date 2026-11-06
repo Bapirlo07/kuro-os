@@ -237,16 +237,17 @@ def main():
             sha = run(["git", "rev-parse", "--verify", a.ref]).stdout.strip()
             if not sha:
                 sys.exit(f"no such branch: {a.ref}")
-            subprocess.run(["git", "worktree", "add", "-q", "--detach", str(co), sha], check=True)
+            # judged as it would land: the branch merged onto the base, so fixes already on the base count
+            subprocess.run(["git", "worktree", "add", "-q", "--detach", str(co), a.base], check=True)
             try:
-                cmd = [str(Path(__file__).resolve()), "--base", a.base] + (["--full"] if a.full else [])
-                code = subprocess.run(cmd, cwd=co).returncode
-                merge = run(["git", "merge-tree", "--write-tree", "--name-only", a.base, sha])
+                merge = run(["git", "merge", "--no-ff", "--no-edit", "-m", f"check {a.ref}", sha], cwd=co)
                 print(f"[{' ok ' if merge.returncode == 0 else 'FAIL'}] merges cleanly into {a.base}")
                 if merge.returncode:
-                    print("\n".join("       " + x for x in merge.stdout.splitlines()[1:12]))
-                    code = 1
-                return code
+                    print("\n".join("       " + x for x in merge.stdout.splitlines()[:12]))
+                    return 1
+                print(f"checking {a.ref} merged onto {a.base}")
+                cmd = [str(Path(__file__).resolve()), "--base", a.base] + (["--full"] if a.full else [])
+                return subprocess.run(cmd, cwd=co).returncode
             finally:
                 subprocess.run(["git", "worktree", "remove", "--force", str(co)], check=False)
 
