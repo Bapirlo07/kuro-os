@@ -23,7 +23,7 @@ const NAMES = {
     power: 'Power Mode', caffeine: 'Caffeine', record: 'Screen Rec', darkmode: 'Dark Style',
     volume: 'Volume', brightness: 'Brightness', battery: 'Battery', media: 'Now Playing', storage: 'Storage',
     airplay: 'AirPlay', remote: 'Remote Access', captions: 'Live Captions', vault: 'Vault',
-    studio: 'Theme Studio', livewall: 'Live Wallpaper',
+    studio: 'Theme Studio', livewall: 'Live Wallpaper', privacy: 'Privacy Screen', displays: 'Displays',
 };
 export const ALL_TILES = Object.keys(NAMES);
 
@@ -47,6 +47,8 @@ function makeTile(id, cc) {
     case 'vault': return new T.CommandTile(id, cc, {title: 'Vault', onTitle: 'Vault Open', icon: 'bapirlo-vault-symbolic', script: 'bapirlo-vault'});
     case 'studio': return new T.StudioTile(id, cc);
     case 'livewall': return new T.CommandTile(id, cc, {title: 'Live Wallpaper', onTitle: 'Live Wallpaper', icon: 'video-display-symbolic', script: 'bapirlo-wallpaper', args: ['live']});
+    case 'privacy': return new T.CommandTile(id, cc, {title: 'Privacy', onTitle: 'Privacy On', icon: 'view-conceal-symbolic', script: 'kuro-privacy'});
+    case 'displays': return new T.CommandTile(id, cc, {title: 'Displays', icon: 'video-display-symbolic', script: 'kuro-displays'});
     case 'brightness': return new T.SliderTile(id, cc, {find: T.FIND.brightness, title: 'Display', icon: 'display-brightness-symbolic'});
     }
     return null;

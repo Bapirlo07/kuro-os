@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.bapirlo-displays" path="/org/gnome/shell/extensions/bapirlo-displays/">
+    <key name="bars-here" type="as">
+      <default><![CDATA[['<Shift><Super>b']]]></default>
+      <summary>Move the top bar and dock to the screen the pointer is on</summary>
+    </key>
+    <key name="bars-to-new-screen" type="b">
+      <default>true</default>
+      <summary>Move the bars to a screen the first time it is plugged in</summary>
+    </key>
+  </schema>
+</schemalist>

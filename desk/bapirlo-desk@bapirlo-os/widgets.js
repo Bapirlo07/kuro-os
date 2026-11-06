@@ -342,12 +342,20 @@ export class DeskWidgets {
         const corner = this._settings.get_string('widgets-corner');
         const right = corner.endsWith('right');
         const top = corner.startsWith('top');
-        let along = MARGIN;
+        // a row that won't fit (a small portable screen) continues on the next one instead of running off the edge
+        let along = MARGIN, rowOffset = 0, rowHeight = 0;
         for (const id of right ? auto.reverse() : auto) {
             const c = this._cards[id];
             const [w, h] = [c.width, c.height];
-            c.set_position(Math.round(right ? b.w - along - w : along), Math.round(top ? b.top : b.bottom - h));
+            if (along > MARGIN && along + w + MARGIN > b.w) {
+                rowOffset += rowHeight + GAP;
+                along = MARGIN;
+                rowHeight = 0;
+            }
+            c.set_position(Math.round(right ? b.w - along - w : along),
+                Math.round(top ? b.top + rowOffset : b.bottom - h - rowOffset));
             along += w + GAP;
+            rowHeight = Math.max(rowHeight, h);
         }
         this._dodge(b, shown);
         if (this._bar)

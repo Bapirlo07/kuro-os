@@ -1,0 +1,9 @@
+{
+  "uuid": "bapirlo-displays@bapirlo-os",
+  "name": "Kuro Displays",
+  "description": "Kuro OS: the easy way to run a portable or external monitor. Plug it in and the top bar and dock move to it; Super+P picks Extend, Mirror or one screen, sets its side, rotation, text size and dimming. Every screen is remembered.",
+  "shell-version": ["50", "51"],
+  "settings-schema": "org.gnome.shell.extensions.bapirlo-displays",
+  "version": 1,
+  "url": "https://github.com/Bapirlo07/kuro-os"
+}

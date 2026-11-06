@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Kuro Displays — control a portable or external monitor (same as the Super+P picker; talks to the extension).
+#   kuro-displays                        open the picker
+#   kuro-displays status                 what's connected, as JSON (exits 0 when an external screen is connected)
+#   kuro-displays extend|mirror|laptop|external
+#   kuro-displays bars laptop|external|here     move the top bar and dock
+#   kuro-displays side left|right|above|below · rotate 0|90|180|270 · scale 100|125|150|200 · dim 0-85
+#   kuro-displays toggle                 open the picker (Control Centre tile)
+set -euo pipefail
+call() { gdbus call --session --dest org.gnome.Shell --object-path /os/bapirlo/Displays --method "os.bapirlo.Displays.$1" "${@:2}"; }
+run() { call Run "$1" "$2" >/dev/null; }
+case ${1:-open} in
+  open|toggle) call Open >/dev/null ;;
+  status)
+    out=$(call Status | sed -e "s/^('//" -e "s/',)\$//")
+    echo "$out"
+    [[ $out == *'"external":true'* ]] ;;
+  extend|mirror|external) run mode "$1" ;;
+  laptop) run mode main ;;
+  bars) run bars "${2:-here}" ;;
+  side|rotate|scale|dim) run "$1" "${2:?value}" ;;
+  -h|--help|help) sed -n 2,8p "$0" ;;
+  *) sed -n 2,8p "$0"; exit 2 ;;
+esac
