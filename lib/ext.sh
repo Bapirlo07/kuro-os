@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Kuro OS — helpers for installing GNOME Shell extensions from extensions.gnome.org.
 # Sourced by the 1xx-*.sh scripts. Every install is pinned to the running shell's major version
 # and refuses an extension whose metadata does not list it.

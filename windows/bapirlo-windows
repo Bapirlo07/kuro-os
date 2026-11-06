@@ -71,7 +71,7 @@ PY
 
 safe_for_rw() {  # reads probe output on stdin; prints reasons, returns 1 if not safe
   local ok=0 k v
-  while IFS== read -r k v; do
+  while IFS='=' read -r k v; do
     case $k in
       bitlocker) [ "$v" = no ] || { echo "  ✗ BitLocker-encrypted"; ok=1; } ;;
       hiberfil)  case $v in absent|clean) ;; *) echo "  ✗ Windows is hibernated / Fast Startup image present (hiberfil.sys = $v)"; ok=1;; esac ;;

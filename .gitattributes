@@ -1,0 +1,10 @@
+# Compiled settings schemas are build output that happens to be tracked: never try to text-merge them.
+# On a conflict, recompile from the .gschema.xml (glib-compile-schemas) and stage the result.
+*.compiled binary
+*.png binary
+*.jpg binary
+*.pdf binary
+*.ttf binary
+*.mp4 binary
+# both agents add to the top of this: keep both sides, never conflict
+CHANGELOG.md merge=union
