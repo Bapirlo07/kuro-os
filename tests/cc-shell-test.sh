@@ -52,6 +52,8 @@ ok(!cc.isOpen,'hidden grab while open: panel closes'); g.dismiss(); hid.destroy(
 const cmd=[...cc._tiles.values()].find(t=>t._cmd);
 if(cmd){ cc.open(false); await sleep(100); ok(cmd.reactive===false,'command tile with no script: not clickable'); cc.close({animate:false}); await sleep(10);
   const prev=cmd._cmd; cmd._cmd=['/nonexistent/x']; cc.open(false); await cmd.activate(); await sleep(50); ok(cc._error.visible&&/not installed/.test(cc._error.text),'failed action shows: '+cc._error.text); cmd._cmd=prev; cc.close({animate:false}); await sleep(10); ok(!cc._error.visible,'banner cleared on close'); }
+// nothing keeps running once the panel is shut
+if(cmd){ const prev=cmd._cmd; cmd._cmd=['true']; cc.open(false); await sleep(50); const acting=cmd.activate(); cc.close({animate:false}); await acting; await sleep(50); ok(!(cmd._timers?.size),'toggle then close: no timers left'); cc.open(false); await cmd.activate(); await sleep(50); ok(cmd._timers?.size===2,'toggle while open: re-checks are scheduled'); cc.close({animate:false}); await sleep(50); ok(cmd._timers.size===0,'closing cancels the re-checks'); cmd._cmd=prev; }
 // disable while open
 cc.open(false); await sleep(30); await Main.extensionManager.disableExtension('$U'); await sleep(200); ok(Main.modalCount===base,'disable while open frees input');
 await Main.extensionManager.enableExtension('$U'); await sleep(800);

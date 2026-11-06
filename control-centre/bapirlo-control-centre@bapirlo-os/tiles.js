@@ -1188,10 +1188,12 @@ class BapirloCommandTile extends Tile {
     async activate() {
         this._set(!this._on);   // answer the click at once; the re-checks below correct it
         const r = await spawn([...this._cmd, 'toggle'], {what: this._title});
-        if (this._gone)
+        // "No timers while closed": a shut panel re-reads its state the next time it opens
+        if (this._gone || !this._cc.isOpen)
             return;
         if (!r.ok)
             this.onOpen();
+        this._clearTimers();
         for (const ms of [1500, 4000]) {
             const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
                 this._timers.delete(id);
@@ -1202,11 +1204,21 @@ class BapirloCommandTile extends Tile {
         }
     }
 
+    onClose() {
+        this._cancel?.cancel();
+        this._clearTimers();
+    }
+
+    _clearTimers() {
+        for (const id of this._timers ?? [])
+            GLib.source_remove(id);
+        this._timers?.clear();
+    }
+
     destroy() {
         this._gone = true;
         this._cancel?.cancel();
-        for (const id of this._timers ?? [])
-            GLib.source_remove(id);
+        this._clearTimers();
         super.destroy();
     }
 });
