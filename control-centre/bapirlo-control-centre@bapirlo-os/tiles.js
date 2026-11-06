@@ -818,7 +818,7 @@ class BapirloBatteryTile extends Tile {
         // short enough for a wide tile: the limit only matters while plugged in
         const capped = limit && limit !== '100' && [1, 4, 5].includes(st);
         this.face.sub.text = capped
-            ? `${st === 1 ? 'Charging' : st === 4 ? 'Full' : 'Plugged'} · max ${limit}%`
+            ? (st === 1 ? `Charging to ${limit}%` : `Held at ${limit}%`)
             : st === 1 ? 'Charging' : st === 4 ? 'Full' : st === 5 ? 'Plugged in' : 'On battery';
         if (it.gicon)
             this.face.icon.gicon = it.gicon;
