@@ -32,7 +32,9 @@ const v=walk(p).filter(a=>/vitals-panel-label/.test(a.style_class??''));
 if(v[0]){const t=v[0].text;await trial('vitals: 9% to 100%',v[0],['9%','100%']);await trial('vitals: temperature',v[0],['9 °C','100 °C']);v[0].text=t;}else ok(false,'vitals label found');
 return res" | say
 DBUS_SESSION_BUS_ADDRESS=$BUS setsid python3 media-widget/test/fake-player.py kurotest > "$T/pl.log" 2>&1 < /dev/null & PL=$!; sleep 2
-ev "$PRE const a=snap(); const q=globalThis[Symbol.for('kuro.mpris.shared')].manager.active; ok(!!q,'song playing'); q.next(); await sleep(500); ok(!diff(a,snap(),/bmb-title/).length,'skip: nothing moves '+diff(a,snap(),/bmb-title/).join(' '));
+# Vitals' live readings would change width during this phase (sealed Vitals also shows network speed); its extremes
+# were measured above. Here only media and island events should move anything.
+ev "$PRE await Main.extensionManager.disableExtension('Vitals@CoreCoding.com'); await sleep(400); const a=snap(); const q=globalThis[Symbol.for('kuro.mpris.shared')].manager.active; ok(!!q,'song playing'); q.next(); await sleep(500); ok(!diff(a,snap(),/bmb-title/).length,'skip: nothing moves '+diff(a,snap(),/bmb-title/).join(' '));
 q.next(); await sleep(500); ok(!diff(a,snap(),/bmb-title/).length,'skip to a long title: nothing moves '+diff(a,snap(),/bmb-title/).join(' '));
 let restyled=0; const btn=p.statusArea['bapirlo-media']; const id=btn.connect('notify::style-class',()=>restyled++);
 const caps=walk(p).filter(c=>/bapirlo-capsule/.test(c.style_class??'')); const first=caps.flatMap(c=>c.get_children()); const ids=first.map(c=>[c,c.connect('notify::style-class',()=>restyled++)]);
