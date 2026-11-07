@@ -28,6 +28,7 @@ import {DepthButton} from './depth.js';
 import {FocusTimer} from './focus.js';
 import {AppName} from './appname.js';
 import {CapsuleLayout} from './layout.js';
+import {SteadyClock} from './steadyclock.js';
 import {BarStates} from './states.js';
 import {FullscreenReveal} from './reveal.js';
 import {BarLooks} from './looks.js';
@@ -70,6 +71,7 @@ export default class BapirloBarExtension extends Extension {
 
         // panel-box placement of everyone (ours and other extensions') lives in layout.js
         this._layout = new CapsuleLayout();
+        this._steadyClock = new SteadyClock();
         this._states = new BarStates(this._layout.capsules);
         for (const box of [Main.panel._leftBox, Main.panel._centerBox, Main.panel._rightBox])
             box.connectObject('child-added', () => this._queueRefresh(), this);
@@ -162,6 +164,8 @@ export default class BapirloBarExtension extends Extension {
         this._reveal = null;
         this._states?.destroy();
         this._states = null;
+        this._steadyClock?.destroy();
+        this._steadyClock = null;
         this._layout?.destroy();
         this._layout = null;
         for (const item of this._items ?? [])

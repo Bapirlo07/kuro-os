@@ -8,3 +8,5 @@
 *.mp4 binary
 # both agents add to the top of this: keep both sides, never conflict
 CHANGELOG.md merge=union
+# every branch adds tests here: keep all of them, never conflict
+tests/run-all merge=union

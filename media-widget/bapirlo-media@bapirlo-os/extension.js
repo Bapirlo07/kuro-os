@@ -11,14 +11,14 @@ import Shell from 'gi://Shell';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import {PlayerManager} from './mpris.js';
+import {acquireManager, releaseManager} from './mpris.js';
 import {MediaButton} from './panel.js';
 import {MediaWidget} from './widget.js';
 
 export default class BapirloMediaExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
-        this._manager = new PlayerManager();
+        this._manager = acquireManager();
 
         // role 'bapirlo-media': bapirlo-bar puts it in its place on the right (after Vitals)
         this._button = new MediaButton(this._manager, this._settings);
@@ -81,7 +81,8 @@ export default class BapirloMediaExtension extends Extension {
         this._destroyWidget();
         this._button?.destroy();
         this._button = null;
-        this._manager?.destroy();
+        if (this._manager)
+            releaseManager();   // the views above have disconnected from it
         this._manager = null;
         this._settings = null;
     }

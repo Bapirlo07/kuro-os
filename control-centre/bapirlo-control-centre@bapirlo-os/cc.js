@@ -17,6 +17,8 @@ const STAGGER_MS = 16;
 const PAGE_MS = 220;
 const WATCH_MS = 250;      // detail page check: input grab + scan state
 const SCAN_LIMIT_MS = 10000;
+const GUARD_MS = 1000;     // panel open: is input still held by something on screen?
+const ERROR_MS = 8000;     // how long a failure message stays
 
 const NAMES = {
     wifi: 'Wi-Fi', bluetooth: 'Bluetooth', dnd: 'Do Not Disturb', nightlight: 'Night Light',
@@ -109,6 +111,11 @@ export class ControlCentre extends PopupMenu.PopupMenu {
         this.box.add_child(this._stack);
 
         // ---- footer
+        this._error = new St.Label({style_class: 'bcc-error', visible: false, x_expand: true});
+        this._error.clutter_text.line_wrap = true;
+        this.box.add_child(this._error);
+        T.setErrorSink(msg => this.showError(msg));
+
         const foot = new St.BoxLayout({style_class: 'bcc-footer', x_expand: true});
         const fbtn = (icon, tip, fn) => {
             const b = new St.Button({style_class: 'bcc-round', can_focus: true, accessible_name: tip,
@@ -123,13 +130,13 @@ export class ControlCentre extends PopupMenu.PopupMenu {
         });
         fbtn('system-lock-screen-symbolic', 'Lock', () => {
             this.close();
-            T.spawn([GLib.build_filenamev([GLib.get_home_dir(), 'bapirlo-os', 'bin', 'bapirlo-lockd']), '--lock-now']);
+            T.spawn([GLib.build_filenamev([GLib.get_home_dir(), 'bapirlo-os', 'bin', 'bapirlo-lockd']), '--lock-now'], {what: 'Locking the screen'});
         });
         fbtn('system-shutdown-symbolic', 'Power off / Restart / Log out', () => this._openPowerMenu());
         // asks first; sets a one-time EFI BootNext, the boot order stays as it is
         fbtn('bapirlo-windows-drive-symbolic', 'Restart to Windows', () => {
             this.close();
-            T.spawn([GLib.build_filenamev([GLib.get_home_dir(), 'bapirlo-os', 'bin', 'bapirlo-restart-windows'])]);
+            T.spawn([GLib.build_filenamev([GLib.get_home_dir(), 'bapirlo-os', 'bin', 'bapirlo-restart-windows'])], {what: 'Restart to Windows', slowMs: 0});
         });
         foot.add_child(new St.Widget({x_expand: true}));
         this._editBtn = fbtn('document-edit-symbolic', 'Edit tiles', () => this.setEditing(!this.editing));
@@ -279,18 +286,55 @@ export class ControlCentre extends PopupMenu.PopupMenu {
             return;
         // close the current page FIRST: it may hold the very menu the new page borrows
         this.closeDetail(false);
-        const d = tile.buildDetail();
+        let d;
+        try {
+            d = tile.buildDetail();
+        } catch (e) {
+            logError(e, 'bapirlo-cc: opening a page');
+            this.showError("That page couldn't open");
+            return;
+        }
         if (!d)
             return;
         this._detailInfo = d;
-        if (d.gicon)
-            this._detailIcon.gicon = d.gicon;
-        else
-            this._detailIcon.icon_name = d.icon ?? null;
-        this._detailTitle.text = d.title;
-        this._detailBody.add_child(d.actor);
-        this._slide(this._main, this._detail, 1);
-        this._watchDetail(d);
+        try {
+            if (d.gicon)
+                this._detailIcon.gicon = d.gicon;
+            else
+                this._detailIcon.icon_name = d.icon ?? null;
+            this._detailTitle.text = d.title;
+            this._detailBody.add_child(d.actor);
+            this._slide(this._main, this._detail, 1);
+            this._watchDetail(d);
+        } catch (e) {
+            logError(e, 'bapirlo-cc: showing a page');
+            this.showError("That page couldn't open");
+            this.closeDetail(false);
+        }
+    }
+
+    // A failure the user should know about: a banner here, or a notification if the panel is shut.
+    showError(msg) {
+        if (!this.isOpen) {
+            Main.notifyError('Control Centre', msg);
+            return;
+        }
+        this._error.text = msg;
+        this._error.show();
+        if (this._errorId)
+            GLib.source_remove(this._errorId);
+        this._errorId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ERROR_MS, () => {
+            this._errorId = 0;
+            this._error.hide();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _clearError() {
+        if (this._errorId)
+            GLib.source_remove(this._errorId);
+        this._errorId = 0;
+        this._error?.hide();
     }
 
     // While a page is open: (1) input must stay grabbed by the Control Centre. A grab held by an
@@ -334,7 +378,35 @@ export class ControlCentre extends PopupMenu.PopupMenu {
         const g = global.stage.get_grab_actor();
         if (!g || this.actor.contains(g))
             return false;
-        return !g.mapped || g === d.menuActor || d.menuActor?.contains(g);
+        return !g.mapped || g === d?.menuActor || !!d?.menuActor?.contains(g);
+    }
+
+    // While the panel is open, with or without a page: input must never be held by something off screen.
+    _startGuard() {
+        this._stopGuard();
+        this._guardId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, GUARD_MS, () => {
+            if (!this._foreignGrab(this._detailInfo))
+                return GLib.SOURCE_CONTINUE;
+            console.warn('bapirlo-cc: a hidden actor holds input — closing to release it');
+            this._guardId = 0;
+            this.close({animate: false});
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _stopGuard() {
+        if (this._guardId)
+            GLib.source_remove(this._guardId);
+        this._guardId = 0;
+    }
+
+    // Closed, but the menu manager still has our grab: it only lets go on this signal, so send it.
+    _releaseIfStuck() {
+        const mgr = Main.panel.menuManager;
+        if (!this.isOpen && mgr.activeMenu === this) {
+            console.warn('bapirlo-cc: still holding input after closing — releasing it');
+            this.emit('open-state-changed', false);
+        }
     }
 
     _stopWatch() {
@@ -405,11 +477,12 @@ export class ControlCentre extends PopupMenu.PopupMenu {
 
     _openPowerMenu() {
         const item = T.FIND.power();
-        if (!item?.menu)
+        if (!item?.menu) {
+            this.showError('The power menu isn\'t available right now');
             return;
-        const d = T.borrowMenu(item, 'Power Off', {icon_name: 'system-shutdown-symbolic'});
-        // reuse openDetail's page handling with an already-built detail
-        this.openDetail({buildDetail: () => d});
+        }
+        // reuse openDetail's page handling, which also reports a failure
+        this.openDetail({buildDetail: () => T.borrowMenu(item, 'Power Off', {icon_name: 'system-shutdown-symbolic'})});
     }
 
     // ------------------------------------------------------------ open / close
@@ -417,8 +490,9 @@ export class ControlCentre extends PopupMenu.PopupMenu {
         if (this.isOpen)
             return;
         for (const t of this._tiles.values())
-            t.onOpen();
+            this._safely(() => t.onOpen(), 'opening a tile');
         super.open(animate);
+        this._startGuard();
         // tiles fade + scale in with a small stagger
         let i = 0;
         for (const id of this._order) {
@@ -440,14 +514,31 @@ export class ControlCentre extends PopupMenu.PopupMenu {
             this.closeDetail();
             return false;
         }
+        // Whatever goes wrong in here, super.close() must run: it is what releases the input grab.
+        this._stopGuard();
+        this._clearError();
         // hand borrowed menus back BEFORE the grab is released
-        this.closeDetail(false);
+        this._safely(() => this.closeDetail(false), 'closing a page');
         if (this.editing)
-            this.setEditing(false);
-        const r = super.close(params);
-        for (const t of this._tiles.values())
-            t.onClose?.();
+            this._safely(() => this.setEditing(false), 'leaving edit mode');
+        let r = false;
+        try {
+            r = super.close(params);
+        } finally {
+            this._releaseIfStuck();
+            for (const t of this._tiles.values())
+                this._safely(() => t.onClose?.(), 'closing a tile');
+        }
         return r;
+    }
+
+    _safely(fn, what) {
+        try {
+            const r = fn();
+            r?.catch?.(e => logError(e, `bapirlo-cc: ${what}`));
+        } catch (e) {
+            logError(e, `bapirlo-cc: ${what}`);
+        }
     }
 
     _isEscape() {
@@ -456,7 +547,10 @@ export class ControlCentre extends PopupMenu.PopupMenu {
     }
 
     destroy() {
-        this.closeDetail(false);
+        this._stopGuard();
+        this._clearError();
+        T.setErrorSink(null);
+        this._safely(() => this.closeDetail(false), 'closing a page');
         this._stopWatch();
         this._settings.disconnectObject(this);
         for (const t of this._tiles.values())

@@ -41,6 +41,8 @@ class BapirloMediaEdgeFade extends Clutter.ShaderEffect {
     }
 });
 
+const CLIP_MS = 200;
+
 export const MediaButton = GObject.registerClass(
 class BapirloMediaButton extends PanelMenu.Button {
     _init(manager, settings) {
@@ -173,13 +175,16 @@ class BapirloMediaButton extends PanelMenu.Button {
             const artist = p.artists.join(', ');
             this._title.text = artist ? `${p.title}  ·  ${artist}` : p.title;
         }
-        this._clip.visible = active;
-        this.remove_style_class_name('bmb-paused');
-        this.remove_style_class_name('bmb-idle');
-        if (!active)
-            this.add_style_class_name('bmb-idle');
-        else if (!p.playing)
-            this.add_style_class_name('bmb-paused');
+        this._showClip(active);
+        // only what changed: touching a style class makes St restyle the button, which shows as a flicker
+        const state = !active ? 'bmb-idle' : !p.playing ? 'bmb-paused' : null;
+        if (state !== this._faceState) {
+            if (this._faceState)
+                this.remove_style_class_name(this._faceState);
+            if (state)
+                this.add_style_class_name(state);
+            this._faceState = state;
+        }
         if (!active || !this._thumbPath) {
             this._thumb.set_style(null);
             this._thumb.child = this._note;
@@ -189,6 +194,38 @@ class BapirloMediaButton extends PanelMenu.Button {
         this._view.actor.visible = !!p;
         this._empty.visible = !p;
         this._halftone.visible = !!p;
+    }
+
+    // The title window slides open and shut instead of snapping 200 px when a song starts or a player quits.
+    _showClip(show) {
+        if (show === this._clipShown)
+            return;
+        const first = this._clipShown === undefined;
+        this._clipShown = show;
+        const clip = this._clip;
+        clip.remove_all_transitions();
+        clip.opacity = 255;
+        clip.min_width_set = false;
+        clip.natural_width_set = false;
+        if (first || !this.mapped) {
+            clip.visible = show;
+            return;
+        }
+        clip.visible = true;
+        const [, full] = clip.get_preferred_width(-1);
+        clip.set({width: show ? 0 : full, opacity: show ? 0 : 255});
+        clip.ease({
+            width: show ? full : 0, opacity: show ? 255 : 0, duration: CLIP_MS,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            onStopped: finished => {
+                if (!finished)
+                    return;     // _showClip reversed it and set everything itself
+                clip.visible = show;
+                clip.opacity = 255;
+                clip.natural_width_set = false;
+                clip.min_width_set = false;
+            },
+        });
     }
 
     async _onArt(path, info, animate) {

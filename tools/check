@@ -221,6 +221,12 @@ def full(changed):
         if r.returncode:
             bad += [f"{u}: {line}" for line in r.stdout.strip().splitlines()[-6:]]
     step(f"isolated GNOME Shell load ({len(uuids)} extensions)", bad)
+    # behaviour tests in a sealed shell, for what this branch touched
+    for test, owner in (("tests/cc-shell-test.sh", "control-centre/"), ("tests/media-shell-test.sh", "media-widget/"),
+                        ("tests/media-shell-test.sh", "dynamic-island/"), ("tests/bar-shell-test.sh", "bar/")):
+        if Path(test).exists() and any(f.startswith(owner) for f in changed):
+            r = run(["bash", test])
+            step(test, [] if r.returncode == 0 else r.stdout.strip().splitlines()[-15:])
 
 
 def main():
