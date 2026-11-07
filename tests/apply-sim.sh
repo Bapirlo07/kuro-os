@@ -122,5 +122,42 @@ is "$(head_)" = "$pre"; ok $? "main is back"
 grep -q sim-bad-login "$EXT/$U/ui.js"; is $? != 0; ok $? "extension restored"
 is -n "$(git -C "$R" for-each-ref refs/bapirlo/rolled-back)"; ok $? "rolled-back commit kept under refs/bapirlo"
 
+echo "11. The log says what happened, and never makes the repo look dirty"
+L=$R/logs/apply.log
+is -s "$L"; ok $? "there is a log"
+is -z "$(git -C "$R" status --porcelain)"; ok $? "the log doesn't dirty the repo"
+grep -q '=== start: .*bapirlo-apply' "$L"; ok $? "runs are recorded with their command"
+grep -q 'STOPPED: not confirmed' "$L"; ok $? "a wrong confirmation says why"
+grep -q 'STOPPED: check failed' "$L"; ok $? "a failed check says why"
+grep -q '  | \[FAIL\]' "$L"; ok $? "the check's own output is kept"
+grep -q 'STOPPED: no snapshot' "$L"; ok $? "a failed snapshot says why"
+grep -q 'ROLLING BACK' "$L"; ok $? "a rollback is recorded"
+grep -q 'main moved ' "$L"; ok $? "the merge is recorded"
+grep -q '=== end: exit' "$L"; ok $? "runs record how they ended"
+"$A" --no-such-flag > /dev/null 2>&1; grep -q 'STOPPED: bad command' "$L"; ok $? "a mistyped command says why"
+mk secret "$CSS" '.sim-secret {}'
+printf 'hunter2-not-the-name\n' | script -qec "$A secret" /dev/null > "$S/out" 2>&1
+grep -q 'hunter2' "$L"; is $? != 0; ok $? "what you type at the prompt isn't logged"
+
+echo "12. Killed at the prompt: on record, nothing changed"
+pre=$(head_)
+mk killed "$CSS" '.sim-killed {}'
+(sleep 240 | script -qec "$A killed" /dev/null > "$S/out" 2>&1) &
+for _ in $(seq 480); do grep -q 'asking you to confirm killed' "$L" && break; sleep 0.25; done
+P=$(grep 'asking you to confirm killed' "$L" | tail -1 | sed 's/.*\[\([0-9]*\)\].*/\1/')
+kill -TERM "$P"; sleep 1
+grep -q "\[$P\] STOPPED: stopped by SIGTERM" "$L"; ok $? "the kill is recorded"
+grep -q "\[$P\] === end: exit 1" "$L"; ok $? "and the end of the run"
+is "$(head_)" = "$pre"; ok $? "main untouched"
+
+echo "13. A log that can't be written blocks a new apply, not a rollback"
+mk nolog "$CSS" '.sim-nolog {}'
+mv "$R/logs" "$S/logs-saved"; : > "$R/logs"
+pre=$(head_); run nolog; is $? != 0; ok $? "apply refused"
+grep -q "can't write" "$S/out"; ok $? "and it says why"
+is "$(head_)" = "$pre"; ok $? "main untouched"
+"$A" --verify > "$S/out" 2>&1; ok $? "verify still runs"
+rm -f "$R/logs"; mv "$S/logs-saved" "$R/logs"
+
 echo; echo "$pass passed, $bad failed"
 [ "$bad" = 0 ]
