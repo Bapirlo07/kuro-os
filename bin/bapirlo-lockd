@@ -23,7 +23,7 @@ SYSTEM = Gio.bus_get_sync(Gio.BusType.SYSTEM)
 SESSION = Gio.bus_get_sync(Gio.BusType.SESSION)
 IDLE = 3        # org.gnome.SessionManager.Presence status
 SS = ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver")
-LOCK_CHECK_SECONDS = 3
+LOCK_WAIT_SECONDS = 10     # the lock screen took 5.4 s on the real desktop, unloading extensions
 
 
 def log(msg):
@@ -66,17 +66,29 @@ def screensaver_active():
     return bool(r.unpack()[0])
 
 
+def already_locked():
+    try:
+        return screensaver_active()
+    except GLib.Error:
+        return False
+
+
 def lock_gnome():
-    """GNOME's lock screen (GDM). Asks, then checks it really came up: Lock() returning proves nothing."""
+    """GNOME's lock screen (GDM). Asks, then watches for it to come up. Lock()'s reply proves nothing either way: it can
+    come after any sensible wait, and on a screen that's already locked it seems not to come at all."""
     try:
         # only the running shell can lock this session: never start a stand-in service
-        SESSION.call_sync(*SS, "Lock", None, None, Gio.DBusCallFlags.NO_AUTO_START, 5000, None)
-        deadline = GLib.get_monotonic_time() + LOCK_CHECK_SECONDS * 1000000
+        SESSION.call(*SS, "Lock", None, None, Gio.DBusCallFlags.NO_AUTO_START, -1, None, None)
+        deadline = GLib.get_monotonic_time() + LOCK_WAIT_SECONDS * 1000000
         while GLib.get_monotonic_time() < deadline:
-            if screensaver_active():
-                return True
+            try:
+                if screensaver_active():
+                    return True
+            except GLib.Error as e:
+                if not e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.TIMED_OUT):    # a busy shell answers late
+                    raise
             GLib.usleep(100000)
-        log(f"GNOME was asked to lock but isn't locked after {LOCK_CHECK_SECONDS} s")
+        log(f"GNOME was asked to lock but isn't locked after {LOCK_WAIT_SECONDS} s")
     except GLib.Error as e:
         log(f"GNOME lock failed: {e.message}")
     return False
@@ -104,6 +116,8 @@ def lock():
     vault = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bapirlo-vault")
     if os.path.exists(vault):
         subprocess.Popen([vault, "autolock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if already_locked():      # Super+L, the idle timer and suspend can all ask for the same lock
+        return True
     path = lightdm_session_path()
     if (path and lock_lightdm(path)) or lock_gnome() or lock_dm_tool():
         log("locked")

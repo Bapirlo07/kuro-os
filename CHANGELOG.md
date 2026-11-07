@@ -2,6 +2,15 @@
 
 Newest first. One entry per piece of work: date, agent, branch, what changed and what the user will notice.
 
+## 2026-11-07, Claude, claude/lock-false-alarm
+You will notice:
+- **No more false "Screen NOT locked" alarms.** Closing the lid on a screen that's already locked raised that critical warning twice, while the screen was locked. It now only appears when the screen really didn't lock within 10 s.
+- **Less delay when the lid closes.** The lock daemon no longer holds up sleep for about 5 s on a screen that's already locked. A slow lock screen, or a shell too busy to answer for a moment, no longer raises the alarm either.
+
+Under the hood: `bin/bapirlo-lockd` returns at once if GNOME is already locked. It no longer waits on `Lock()`'s reply, which the log suggests never comes on a locked screen and which can come late on a slow one; it sends the request and watches `GetActive`, which also tolerates a shell too busy to answer for a moment. `tests/lock-test.sh`'s fake GNOME can now hang, lock late, freeze and already be locked; it always answered at once before, which is why the tests missed this.
+
+Not tested: a real GNOME lock screen. A sealed shell uses the real system bus, so locking one could set the real session's locked flag; the fix relies on the fake and on the real log. Closing the lid without pressing Super+L first has no real run in the log either.
+
 ## 2026-11-06, Claude, claude/stability-ui
 You will notice:
 - **Control Centre:** when something fails you get a red line saying what happened, instead of nothing. It can't freeze the desktop if a page or tile misbehaves. Slightly stronger text contrast, visible keyboard focus, and the battery subtitle no longer cuts off. The Theme Studio tile now reads "Themes" so its row matches the others.
