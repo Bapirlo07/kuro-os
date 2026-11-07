@@ -57,6 +57,7 @@ Check the diff against these rules and for: bugs, hangs (anything synchronous in
 | `tools/test-ext UUID` | Extension in a separate GNOME Shell window. Add `--headless` for no window |
 | `tests/run-all` | Fast tests. Add new ones here |
 | `tests/apply-sim.sh` | Proves `bapirlo-apply`'s safety paths in a sandbox. Run it if you change that script |
+| `logs/apply.log` | What every `bapirlo-apply` run did and why it stopped. Git-ignored. Read it before saying what was applied |
 | `bash tools/dev-setup.sh` | Reinstalls the lint tools privately under `~/.local/share/bapirlo-dev` |
 
 Old scripts carry lint warnings: warnings fail only in files your branch changes, errors fail everywhere.
