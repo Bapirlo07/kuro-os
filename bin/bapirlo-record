@@ -9,7 +9,10 @@ UNIT=bapirlo-record.service
 OUT=${BAPIRLO_RECORD_DIR:-$HOME/Videos/Recordings}
 CONF=${XDG_CONFIG_HOME:-$HOME/.config}/bapirlo/replay.conf
 FPS=60 QUALITY=high CAPTURE=screen AUDIO=default_output
-[ -f "$CONF" ] && . "$CONF"
+if [ -f "$CONF" ]; then
+  # shellcheck disable=SC1090 # user-controlled settings file
+  . "$CONF"
+fi
 
 start() {
   mkdir -p "$OUT"

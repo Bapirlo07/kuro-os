@@ -20,7 +20,8 @@ FF=$(cd "$HERE/studio" && python3 -c 'import studio; print(studio.FIREFOX or "")
 
 backup() {
   if [ -e "$LATEST" ]; then echo "backup kept: $(readlink -f "$LATEST")"; return; fi
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round12
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round12
   mkdir -p "$BK"
   cp -a "$EXT_DIR/$DESK" "$BK/"
   [ -f "$VSC" ] && cp -a "$VSC" "$BK/vscode-settings.json"

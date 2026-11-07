@@ -26,7 +26,8 @@ apply() {
     echo "No Timeshift snapshot \"Before round 6\" yet — run first:  sudo bash $HERE/600-round6-storage.sh"
     exit 1
   fi
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-control-centre
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-control-centre
   mkdir -p "$BK"
   [ -d "$EXT/$UUID" ] && cp -a "$EXT/$UUID" "$BK/$UUID"
   dconf dump $DCONF > "$BK/control-centre.dconf"

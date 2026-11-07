@@ -48,11 +48,12 @@ apply() {
   fi
   [ -n "${BAPIRLO_INSTALLER:-}" ] || sudo timeshift --list --scripted | grep "Before round 3"
 
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round3-install
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round3-install
   mkdir -p "$BK"
   pacman -Q > "$BK/packages-before.txt"
   sudo cp -a /etc/ufw "$BK/etc-ufw"
-  sudo ufw status verbose > "$BK/ufw-status-before.txt" || true
+  sudo ufw status verbose 2>&1 | tee "$BK/ufw-status-before.txt" >/dev/null || true
   systemctl is-enabled ufw > "$BK/ufw-enabled.txt" 2>&1 || true
   [ -d "$PTHEME" ] && sudo cp -a "$PTHEME" "$BK/plymouth-theme"
   for f in "${FILES[@]}"; do [ -e "$f" ] && echo "$f" >> "$BK/preexisting.txt"; done; touch "$BK/preexisting.txt"

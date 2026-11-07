@@ -19,7 +19,8 @@ LATEST=$H/theme-backups/LATEST-TIMESHIFT
 
 apply() {
   [ "$(findmnt -no UUID /)" = "$ROOT_UUID" ] || { echo "root UUID changed — stopping"; exit 1; }
-  local BK=$H/theme-backups/$(date +%Y%m%d-%H%M%S)-timeshift
+  local BK
+  BK=$H/theme-backups/$(date +%Y%m%d-%H%M%S)-timeshift
   mkdir -p "$BK"
   [ -d /etc/timeshift ] && cp -a /etc/timeshift "$BK/etc-timeshift"
   [ -e "$CRON" ] && cp -a "$CRON" "$BK/"

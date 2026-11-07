@@ -42,7 +42,8 @@ settings() {
 }
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-topbar-layout
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-topbar-layout
   mkdir -p "$BK"
   cp -a "$THEME" "$BK/Bapirlo-Kuro"
   [ -d "$EXT_DIR/$UUID" ] && cp -a "$EXT_DIR/$UUID" "$BK/ext-before"

@@ -24,7 +24,8 @@ UNITS=~/.config/systemd/user
 LATEST=~/theme-backups/LATEST-DAILY
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-daily
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-daily
   mkdir -p "$BK"
   backup_dconf "$BK" "${PATHS[@]}"
   backup_keys "$BK" "${KEYS[@]}"

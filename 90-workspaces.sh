@@ -24,7 +24,8 @@ custom() { # id name binding command
 }
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-workspaces
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-workspaces
   mkdir -p "$BK"
   dconf dump / > "$BK/dconf-full.ini"
   dconf read $WMK/switch-to-workspace-left  > "$BK/ws-left.txt"  || true

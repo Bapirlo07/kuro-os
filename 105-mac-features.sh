@@ -20,7 +20,8 @@ KEYS=("org.gnome.desktop.wm.keybindings switch-input-source" "org.gnome.desktop.
 LATEST=~/theme-backups/LATEST-MAC-FEATURES
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-mac-features
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-mac-features
   mkdir -p "$BK"
   backup_dconf "$BK" "${PATHS[@]}"
   backup_keys "$BK" "${KEYS[@]}"

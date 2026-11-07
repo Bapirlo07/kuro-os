@@ -13,7 +13,8 @@ LATEST=~/theme-backups/LATEST-GSCONNECT
 
 apply() {
   command -v openssl >/dev/null || { echo "openssl missing (GSConnect needs it)"; exit 1; }
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-gsconnect
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-gsconnect
   mkdir -p "$BK"
   backup_dconf "$BK" "${PATHS[@]}"
   touch "$BK/preexisting.txt"

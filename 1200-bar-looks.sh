@@ -18,7 +18,8 @@ LOOK=${LOOK:-manga}
 
 backup() {
   if [ -e "$LATEST" ]; then echo "backup kept: $(readlink -f "$LATEST")"; return; fi   # the pre-looks bar
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-bar-looks
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-bar-looks
   mkdir -p "$BK/extensions"
   cp -a "$EXT_DIR/$UUID" "$BK/extensions/"
   dconf dump $DCONF > "$BK/bapirlo-bar.dconf"

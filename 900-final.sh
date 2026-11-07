@@ -43,7 +43,8 @@ apply() {
   if [ -z "${BAPIRLO_INSTALLER:-}" ] && ! grep -qs '"Before final"' /timeshift/snapshots/*/info.json; then
     echo "No Timeshift snapshot \"Before final\" yet — run first:  sudo bash $HERE/900-final-install.sh"; exit 1
   fi
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-final
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-final
   mkdir -p "$BK"/{ext,apps,units}
   for e in $CC $BAR "${NEW_EXTS[@]}"; do [ -d "$EXT/$e" ] && cp -a "$EXT/$e" "$BK/ext/"; done
   ls "$BK/ext" > "$BK/ext.list"

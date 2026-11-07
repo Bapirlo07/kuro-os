@@ -14,7 +14,8 @@ FF=~/.config/fastfetch/config.jsonc
 LATEST=~/theme-backups/LATEST-IDENTITY
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-identity
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-identity
   mkdir -p "$BK"
   cp -a "$FF" "$BK/config.jsonc"
   [ -e "$ICONS/scalable/apps/lectern.svg" ] && cp -a "$ICONS/scalable/apps/lectern.svg" "$BK/"

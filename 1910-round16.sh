@@ -33,7 +33,8 @@ desk_gs() { gsettings --schemadir "$EXT_DIR/$DESK/schemas" "$@"; }
 
 backup() {
   if [ -e "$LATEST" ]; then echo "backup kept: $(readlink -f "$LATEST")"; return; fi
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round16
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-round16
   mkdir -p "$BK/looks"
   cp -a "$EXT_DIR/$DESK" "$EXT_DIR/$CC" "$EXT_DIR/$BAR" "$BK/"
   gsettings get org.gnome.shell enabled-extensions > "$BK/enabled-extensions.txt"
@@ -62,7 +63,7 @@ if [ "${1:-}" = restore ]; then
          "$UNITS/bapirlo-doctor.timer.d/weekly.conf"
   systemctl --user daemon-reload
   echo "Round 16 taken out (log out/in to unload the extension code). Screen-time files stay in"
-  echo "~/.local/state/bapirlo/screentime — delete that folder if you don't want them."
+  echo "$HOME/.local/state/bapirlo/screentime — delete that folder if you do not want them."
   exit 0
 fi
 

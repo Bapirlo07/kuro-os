@@ -21,7 +21,8 @@ reload_theme() {   # make user-theme re-read the CSS without a logout
 }
 
 apply() {
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-topbar-v2
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-topbar-v2
   mkdir -p "$BK"
   cp -a "$THEME" "$BK/Bapirlo-Kuro"
   backup_dconf "$BK" "${PATHS[@]}"

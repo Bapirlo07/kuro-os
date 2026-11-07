@@ -33,7 +33,8 @@ apply() {
   fi
   sudo timeshift --list --scripted | grep "Before polish"
 
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-polish-cleanup
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-polish-cleanup
   mkdir -p "$BK/etc" "$BK/config"
   pacman -Q > "$BK/packages-before.txt"
   local present=()
@@ -71,9 +72,12 @@ restore() {
   local BK; BK=$(cat "$LATEST")
   sudo -v
   if [ -s "$BK/removed-all.txt" ]; then
-    sudo pacman -S --needed $(cat "$BK/removed-explicit.txt")
-    # libraries come back as dependencies; mark the originals explicit again
-    sudo pacman -D --asexplicit $(cat "$BK/removed-explicit.txt") >/dev/null
+    mapfile -t removed_explicit < "$BK/removed-explicit.txt"
+    if ((${#removed_explicit[@]})); then
+      sudo pacman -S --needed "${removed_explicit[@]}"
+      # libraries come back as dependencies; mark the originals explicit again
+      sudo pacman -D --asexplicit "${removed_explicit[@]}" >/dev/null
+    fi
   fi
   [ -d "$BK/etc" ] && sudo cp -a "$BK/etc/." /
   [ -d "$BK/$COMPIZ" ] && cp -a "$BK/$COMPIZ" "$EXT_DIR/"

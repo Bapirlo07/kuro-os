@@ -20,7 +20,8 @@ apply() {
   if [ -s "$LATEST" ] && [ -d "$(cat "$LATEST")" ]; then
     echo "re-run: keeping the first backup -> $(cat "$LATEST")"
   else
-    local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-hyprland
+    local BK
+    BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-hyprland
     mkdir -p "$BK"
     for f in "${FILES[@]}"; do
       [ -e ~/.config/"$f" ] && [ ! -L ~/.config/"$f" ] && { mkdir -p "$BK/$(dirname "$f")"; cp -a ~/.config/"$f" "$BK/$f"; }

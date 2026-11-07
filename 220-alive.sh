@@ -24,7 +24,8 @@ PALETTE="['#1C1418', '#E11D2E', '#3FC69A', '#F2B45A', '#7C9CFF', '#F08AA4', '#6F
 
 apply() {
   command -v matugen >/dev/null || { echo "matugen missing — run 200-round2-install.sh first"; exit 1; }
-  local BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-alive
+  local BK
+  BK=~/theme-backups/$(date +%Y%m%d-%H%M%S)-alive
   mkdir -p "$BK"
   backup_dconf "$BK" "${PATHS[@]}"
   cp -a "$ALAC" "$BK/alacritty.toml"
