@@ -11,7 +11,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {Island} from './island.js';
 import * as Views from './views.js';
-import {PlayerManager} from './mpris.js';
+import {acquireManager, releaseManager} from './mpris.js';
 import {resolveArt} from './art.js';
 
 const UPowerIface = `<node><interface name="org.freedesktop.UPower.Device">
@@ -49,10 +49,13 @@ export default class BapirloIsland extends Extension {
         if (this._armId)
             GLib.source_remove(this._armId);
         this._armId = 0;
-        this._players?.destroy();
-        this._players = null;
         this._trackPlayer?.disconnectObject(this);
         this._trackPlayer = null;
+        if (this._players) {
+            this._players.disconnectObject(this);
+            releaseManager();
+        }
+        this._players = null;
         this._power = null;
         if (this._powerId)
             Gio.DBus.system.signal_unsubscribe(this._powerId);
@@ -143,7 +146,7 @@ export default class BapirloIsland extends Extension {
 
     // ---------- now playing ----------
     _hookMedia() {
-        this._players = new PlayerManager();
+        this._players = acquireManager();
         const follow = () => {
             this._trackPlayer?.disconnectObject(this);
             this._trackPlayer = this._players.active;

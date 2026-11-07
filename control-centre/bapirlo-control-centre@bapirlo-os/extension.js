@@ -92,6 +92,7 @@ export default class BapirloControlCentre extends Extension {
             Main.wm.removeKeybinding('open-classic');
         }
         if (this._cc) {
+            this._cc.close({animate: false});   // releases the grab before the menu goes away
             Main.panel.menuManager.removeMenu(this._cc);
             this._cc.destroy();
             this._qs?.remove_style_pseudo_class('checked');

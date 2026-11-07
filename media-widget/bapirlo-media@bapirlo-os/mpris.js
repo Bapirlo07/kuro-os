@@ -1,5 +1,7 @@
 // Kuro Media — MPRIS player tracking.
 // One Player per org.mpris.MediaPlayer2.* bus name; PlayerManager picks the one to show.
+// One backend: the media widget and the Dynamic Island share a single PlayerManager through
+// acquireManager() / releaseManager(), so each player has one set of proxies however many views show it.
 // Position is extrapolated locally (MPRIS never signals it) and re-synced on events,
 // so nothing polls D-Bus on a tight loop.
 import Gio from 'gi://Gio';
@@ -161,8 +163,13 @@ export const Player = GObject.registerClass({
     _readMetadata() {
         const md = {};
         const raw = this._player.Metadata ?? {};
-        for (const k in raw)
-            md[k] = raw[k].deepUnpack();
+        for (const k in raw) {
+            try {
+                md[k] = raw[k].deepUnpack();
+            } catch {
+                // one odd field from a player must not lose the whole track
+            }
+        }
         const artists = Array.isArray(md['xesam:artist'])
             ? md['xesam:artist'].filter(a => typeof a === 'string')
             : typeof md['xesam:artist'] === 'string' ? [md['xesam:artist']] : [];
@@ -201,7 +208,18 @@ export const Player = GObject.registerClass({
             this.syncPosition();
         if (track)
             this.emit('track-changed');
-        this.emit('changed');
+        this._queueChanged();
+    }
+
+    // players (browsers above all) send bursts of property changes: views hear about each burst once
+    _queueChanged() {
+        if (this._changedId)
+            return;
+        this._changedId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._changedId = 0;
+            this.emit('changed');
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     // Position is not cached by the proxy (players don't emit it) — ask explicitly
@@ -266,6 +284,9 @@ export const Player = GObject.registerClass({
 
     destroy() {
         this._cancellable.cancel();
+        if (this._changedId)
+            GLib.source_remove(this._changedId);
+        this._changedId = 0;
         if (this._player) {
             this._player.disconnectObject(this);
             if (this._seekedId)
@@ -389,3 +410,21 @@ export const PlayerManager = GObject.registerClass({
         this._active = null;
     }
 });
+
+// The shared manager lives on the global object: each extension loads its own copy of this module.
+const SHARED = Symbol.for('kuro.mpris.shared');
+
+export function acquireManager() {
+    const shared = globalThis[SHARED] ??= {manager: new PlayerManager(), users: 0};
+    shared.users++;
+    return shared.manager;
+}
+
+// Disconnect your own signals first. The last one out stops the backend.
+export function releaseManager() {
+    const shared = globalThis[SHARED];
+    if (!shared || --shared.users > 0)
+        return;
+    shared.manager.destroy();
+    delete globalThis[SHARED];
+}

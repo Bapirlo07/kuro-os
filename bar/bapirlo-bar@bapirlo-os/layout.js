@@ -21,6 +21,15 @@ const EXTRAS_FIRST = ['ArchUpdateIndicator', 'bapirlo-replay', 'bapirlo-fullscre
 const SYSTEM = ['bapirlo-privacy', 'screenRecording', 'screenSharing', 'dwellClick', 'a11y', 'keyboard', 'quickSettings'];
 export const HIDDEN = ['clipboardIndicator'];   // Super+V still opens its menu (see states.js)
 
+function setClass(actor, name, on) {
+    if (actor.has_style_class_name(name) === on)
+        return;
+    if (on)
+        actor.add_style_class_name(name);
+    else
+        actor.remove_style_class_name(name);
+}
+
 export class CapsuleLayout {
     constructor() {
         const panel = Main.panel;
@@ -165,12 +174,11 @@ export class CapsuleLayout {
             const shown = cap.get_children().filter(ch => ch.visible && (ch.get_first_child?.()?.visible ?? true));
             cap.visible = shown.length > 0;
             // first/last visible child get rounded ends of their own hover highlight
+            // only what changed: touching a style class makes St restyle it, which shows as a flicker
             for (const ch of cap.get_children()) {
-                ch.remove_style_class_name('bapirlo-cap-first');
-                ch.remove_style_class_name('bapirlo-cap-last');
+                setClass(ch, 'bapirlo-cap-first', ch === shown[0]);
+                setClass(ch, 'bapirlo-cap-last', ch === shown.at(-1));
             }
-            shown[0]?.add_style_class_name('bapirlo-cap-first');
-            shown.at(-1)?.add_style_class_name('bapirlo-cap-last');
         }
     }
 

@@ -22,38 +22,62 @@ function hashName(s, ext) {
 }
 
 function pruneCache() {
-    try {
-        const dir = Gio.File.new_for_path(CACHE_DIR);
-        const en = dir.enumerate_children('standard::name,time::modified', 0, null);
-        const files = [];
-        let info;
-        while ((info = en.next_file(null)))
-            files.push([info.get_modification_date_time()?.to_unix() ?? 0, info.get_name()]);
-        files.sort((a, b) => b[0] - a[0]);
-        for (const [, name] of files.slice(MAX_CACHED))
-            dir.get_child(name).delete(null);
-    } catch {}
+    const dir = Gio.File.new_for_path(CACHE_DIR);
+    dir.enumerate_children_async('standard::name,time::modified', Gio.FileQueryInfoFlags.NONE,
+        GLib.PRIORITY_LOW, null, (d, res) => {
+            let en;
+            try {
+                en = d.enumerate_children_finish(res);
+            } catch {
+                return;
+            }
+            const files = [];
+            const more = () => en.next_files_async(64, GLib.PRIORITY_LOW, null, (e, r) => {
+                let infos = [];
+                try {
+                    infos = e.next_files_finish(r);
+                } catch {}
+                if (infos.length) {
+                    infos.forEach(i => files.push([i.get_modification_date_time()?.to_unix() ?? 0, i.get_name()]));
+                    more();
+                    return;
+                }
+                files.sort((x, y) => y[0] - x[0]);
+                for (const [, name] of files.slice(MAX_CACHED)) {
+                    dir.get_child(name).delete_async(GLib.PRIORITY_LOW, null, (f, rr) => {
+                        try {
+                            f.delete_finish(rr);
+                        } catch {}
+                    });
+                }
+            });
+            more();
+        });
 }
 
-// Resolve an MPRIS artUrl to a local path (downloading http(s) covers once).
-export async function resolveArt(url, cancellable) {
-    if (!url)
-        return null;
-    if (url.startsWith('file://') || url.startsWith('/')) {
-        const f = url.startsWith('/') ? Gio.File.new_for_path(url) : Gio.File.new_for_uri(url);
-        return f.query_exists(null) ? f.get_path() : null;
-    }
-    if (!/^https?:\/\//.test(url))
-        return null;
-    const path = GLib.build_filenamev([cacheDir(), hashName(url, '.img')]);
-    if (GLib.file_test(path, GLib.FileTest.EXISTS))
-        return path;
+function fileExists(file) {
+    return new Promise(resolve => {
+        file.query_info_async('standard::type', Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_LOW, null, (f, r) => {
+            try {
+                f.query_info_finish(r);
+                resolve(true);
+            } catch {
+                resolve(false);
+            }
+        });
+    });
+}
+
+// Each extension loads its own copy of this module; one download per cover, whoever asks.
+const DOWNLOADS = Symbol.for('kuro.art.downloads');
+
+async function download(url, path) {
     _session ??= new Soup.Session({timeout: 10, user_agent: 'bapirlo-media-widget'});
     const msg = Soup.Message.new('GET', url);
     if (!msg)
         return null;
     const bytes = await new Promise((resolve, reject) => {
-        _session.send_and_read_async(msg, GLib.PRIORITY_LOW, cancellable, (s, r) => {
+        _session.send_and_read_async(msg, GLib.PRIORITY_LOW, null, (s, r) => {
             try {
                 resolve(s.send_and_read_finish(r));
             } catch (e) {
@@ -64,24 +88,69 @@ export async function resolveArt(url, cancellable) {
     if (msg.get_status() !== Soup.Status.OK || !bytes?.get_size())
         return null;
     const tmp = `${path}.part`;
-    Gio.File.new_for_path(tmp).replace_contents(bytes.toArray(), null, false,
-        Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+    await new Promise((resolve, reject) => {
+        Gio.File.new_for_path(tmp).replace_contents_bytes_async(bytes, null, false,
+            Gio.FileCreateFlags.REPLACE_DESTINATION, null, (f, r) => {
+                try {
+                    f.replace_contents_finish(r);
+                    resolve();
+                } catch (e) {
+                    reject(e);
+                }
+            });
+    });
     GLib.rename(tmp, path);
     pruneCache();
     return path;
 }
 
+// Resolve an MPRIS artUrl to a local path (downloading http(s) covers once).
+export async function resolveArt(url, cancellable) {
+    if (!url)
+        return null;
+    if (url.startsWith('file://') || url.startsWith('/')) {
+        const f = url.startsWith('/') ? Gio.File.new_for_path(url) : Gio.File.new_for_uri(url);
+        return await fileExists(f) ? f.get_path() : null;
+    }
+    if (!/^https?:\/\//.test(url))
+        return null;
+    const path = GLib.build_filenamev([cacheDir(), hashName(url, '.img')]);
+    if (await fileExists(Gio.File.new_for_path(path)))
+        return path;
+    // shared, so one caller's cancel doesn't cost the other its cover; Soup's own timeout ends it
+    const downloads = globalThis[DOWNLOADS] ??= new Map();
+    let job = downloads.get(url);
+    if (!job) {
+        job = download(url, path).finally(() => downloads.delete(url));
+        downloads.set(url, job);
+    }
+    const result = await job;
+    return cancellable?.is_cancelled() ? null : result;
+}
+
 function loadScaled(path, w, h, cancellable) {
     return new Promise((resolve, reject) => {
-        const stream = Gio.File.new_for_path(path).read(cancellable);
-        GdkPixbuf.Pixbuf.new_from_stream_at_scale_async(stream, w, h, true, cancellable, (s, r) => {
+        Gio.File.new_for_path(path).read_async(GLib.PRIORITY_LOW, cancellable, (file, opened) => {
+            let stream;
             try {
-                resolve(GdkPixbuf.Pixbuf.new_from_stream_finish(r));
+                stream = file.read_finish(opened);
             } catch (e) {
                 reject(e);
-            } finally {
-                stream.close(null);
+                return;
             }
+            GdkPixbuf.Pixbuf.new_from_stream_at_scale_async(stream, w, h, true, cancellable, (s, r) => {
+                try {
+                    resolve(GdkPixbuf.Pixbuf.new_from_stream_finish(r));
+                } catch (e) {
+                    reject(e);
+                } finally {
+                    stream.close_async(GLib.PRIORITY_LOW, null, (st, c) => {
+                        try {
+                            st.close_finish(c);
+                        } catch {}
+                    });
+                }
+            });
         });
     });
 }

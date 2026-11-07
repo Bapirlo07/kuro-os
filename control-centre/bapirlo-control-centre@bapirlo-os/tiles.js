@@ -16,31 +16,59 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Slider} from 'resource:///org/gnome/shell/ui/slider.js';
 
 import {buildMixer} from './mixer.js';
+import * as Sys from './sys.js';
 
 export const EASE = Clutter.AnimationMode.EASE_OUT_QUAD;
 const HOME = GLib.get_home_dir();
 const BIN = GLib.build_filenamev([HOME, 'bapirlo-os', 'bin']);
 const LOW_DISK_GB = 15;
 
-export function spawn(argv) {
-    try {
-        Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE);
-    } catch (e) {
-        logError(e, `bapirlo-cc: ${argv[0]} failed`);
+// Where a failure is shown. The Control Centre points this at its banner while it exists.
+let errorSink = msg => Main.notifyError('Control Centre', msg);
+export function setErrorSink(fn) {
+    errorSink = fn ?? (msg => Main.notifyError('Control Centre', msg));
+}
+export const reportError = msg => errorSink(msg);
+
+const CANCELLED_AUTH = [126, 130];   // pkexec: you pressed Cancel. Not an error
+const SLOW_MS = 20000;
+
+// Start a user action and report if it fails. Never killed: a toggle may legitimately take a while, so after slowMs
+// (0 = never) the user is told it's slow instead. Resolves with Sys.run's result.
+export async function spawn(argv, {what = GLib.path_get_basename(argv[0]), slowMs = SLOW_MS} = {}) {
+    let slow = 0;
+    if (slowMs > 0) {
+        slow = GLib.timeout_add(GLib.PRIORITY_LOW, slowMs, () => {
+            slow = 0;
+            reportError(`${what} is taking longer than usual`);
+            return GLib.SOURCE_REMOVE;
+        });
     }
+    const r = await Sys.run(argv, {timeoutMs: 0});
+    if (slow)
+        GLib.source_remove(slow);
+    if (!r.ok && !CANCELLED_AUTH.includes(r.code)) {
+        logError(new Error(r.message), `bapirlo-cc: ${argv[0]}`);
+        reportError(`${what}: ${r.message}`);
+    }
+    return r;
 }
 
 // GUI apps (Settings, Disk Usage, Files): GTK4 renders with Vulkan, and enumerating the NVIDIA
 // ICD wakes the sleeping dGPU — the whole screen stalls ~1.7 s while it powers up. Intel only.
 const IGPU_VK = '/usr/share/vulkan/icd.d/intel_icd.json';
-export function spawnApp(argv) {
+let igpuVk = null;
+export async function spawnApp(argv) {
+    igpuVk ??= Sys.exists(IGPU_VK);
+    const haveIntel = await igpuVk;
     try {
         const l = new Gio.SubprocessLauncher({flags: Gio.SubprocessFlags.NONE});
-        if (GLib.file_test(IGPU_VK, GLib.FileTest.EXISTS))
+        if (haveIntel)
             l.setenv('VK_DRIVER_FILES', IGPU_VK, true);
         l.spawnv(argv);
     } catch (e) {
         logError(e, `bapirlo-cc: ${argv[0]} failed`);
+        reportError(`Couldn't open ${GLib.path_get_basename(argv[0])}`);
     }
 }
 
@@ -313,64 +341,70 @@ class BapirloMirrorTile extends Tile {
 // Esc / click-outside call the no-op close below). So the menu leaves that manager while borrowed.
 export function borrowMenu(item, title, iconActor, {scanSpinner = null} = {}) {
     const menu = item.menu;
-    // the manager belongs to the item that created the menu (for Power Off: a hidden ShutdownItem)
-    const mgr = menu.sourceActor?._menuManager ?? item._menuManager ?? null;
-    mgr?.removeMenu(menu);
-    const box = menu.box;
-    const home = box.get_parent();
-    home?.remove_child(box);
+    // every change records its undo as it happens: failing half way can't leave the menu half borrowed
+    const undo = [];
+    const giveBack = () => {
+        for (const step of undo.splice(0)) {
+            try {
+                step();
+            } catch (e) {
+                logError(e, 'bapirlo-cc: returning a borrowed menu');
+            }
+        }
+    };
     const holder = new St.BoxLayout({style_class: 'bcc-borrowed', orientation: Clutter.Orientation.VERTICAL, x_expand: true});
-    holder.add_child(box);
-    box.opacity = 255;
-    box.add_style_class_name('bcc-borrowed-box');
-    // the page has its own header; and don't let the menu stretch to fill the page
-    const header = menu._header;
-    const headerWas = header?.visible;
-    header?.hide();
-    const stretch = box.get_children().map(c => [c, c.y_expand]);
-    box.y_expand = false;
-    stretch.forEach(([c]) => (c.y_expand = false));
-    const wasOpen = menu.isOpen;
-    menu.isOpen = true;
-    menu.emit('open-state-changed', true);
-    // items close "their" menu when activated; keep the Control Centre open instead
-    const origClose = menu.close;
-    menu.close = () => false;
-    // each step on its own: one failing must not leave the menu half borrowed
-    const steps = [
-        () => (menu.close = origClose),
-        () => {
-            menu.isOpen = wasOpen;
-            menu.emit('open-state-changed', false);
-        },
-        () => box.remove_style_class_name('bcc-borrowed-box'),
-        () => header && (header.visible = headerWas),
-        () => {
-            stretch.forEach(([c, y]) => (c.y_expand = y));
-            box.y_expand = true;
-        },
-        () => {
+    try {
+        // the manager belongs to the item that created the menu (for Power Off: a hidden ShutdownItem)
+        const mgr = menu.sourceActor?._menuManager ?? item._menuManager ?? null;
+        mgr?.removeMenu(menu);
+        undo.unshift(() => mgr?.addMenu(menu));   // after the "closed" signal, so it never grabs
+        const box = menu.box;
+        const home = box.get_parent();
+        home?.remove_child(box);
+        undo.unshift(() => {
             if (box.get_parent() === holder)
                 holder.remove_child(box);
             if (home && !box.get_parent())
                 home.add_child(box);
-        },
-        () => mgr?.addMenu(menu),   // after the "closed" signal, so it never grabs
-    ];
+        });
+        holder.add_child(box);
+        box.opacity = 255;
+        box.add_style_class_name('bcc-borrowed-box');
+        undo.unshift(() => box.remove_style_class_name('bcc-borrowed-box'));
+        // the page has its own header; and don't let the menu stretch to fill the page
+        const header = menu._header;
+        const headerWas = header?.visible;
+        header?.hide();
+        undo.unshift(() => header && (header.visible = headerWas));
+        const stretch = box.get_children().map(c => [c, c.y_expand]);
+        box.y_expand = false;
+        stretch.forEach(([c]) => (c.y_expand = false));
+        undo.unshift(() => {
+            stretch.forEach(([c, y]) => (c.y_expand = y));
+            box.y_expand = true;
+        });
+        const wasOpen = menu.isOpen;
+        menu.isOpen = true;
+        undo.unshift(() => {
+            menu.isOpen = wasOpen;
+            menu.emit('open-state-changed', false);
+        });
+        menu.emit('open-state-changed', true);
+        // items close "their" menu when activated; keep the Control Centre open instead
+        const origClose = menu.close;
+        menu.close = () => false;
+        undo.unshift(() => (menu.close = origClose));
+    } catch (e) {
+        giveBack();
+        holder.destroy();
+        throw e;
+    }
     return {
         title, gicon: iconActor.gicon, icon: iconActor.icon_name, actor: holder,
         menuActor: menu.actor,
         // the stock Wi-Fi spinner lives in the (hidden) header; it is visible while a scan runs
         scanning: scanSpinner ? () => scanSpinner.opacity > 0 : null,
-        onClose: () => {
-            for (const s of steps) {
-                try {
-                    s();
-                } catch (e) {
-                    logError(e, 'bapirlo-cc: returning a borrowed menu');
-                }
-            }
-        },
+        onClose: giveBack,
     };
 }
 
@@ -545,7 +579,11 @@ class BapirloPowerTile extends Tile {
                 try {
                     c.call_finish(r);
                 } catch (e) {
+                    if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                        return;
                     logError(e, 'bapirlo-cc: could not set power profile');
+                    reportError('Could not change the power mode');
+                    this._sync();
                 }
             });
     }
@@ -598,14 +636,13 @@ const UnitProxy = Gio.DBusProxy.makeProxyWrapper(`<node><interface name="org.fre
 </interface></node>`);
 const unitPath = n => `/org/freedesktop/systemd1/unit/${n.replace(/[^A-Za-z0-9]/g, c => `_${c.charCodeAt(0).toString(16).padStart(2, '0')}`)}`;
 
-function watchUnit(name, cb, cancellable) {
-    const p = new UnitProxy(Gio.DBus.session, SD, unitPath(name), (px, e) => {
-        if (e)
+function watchUnit(name, owner, cb, cancellable) {
+    return new UnitProxy(Gio.DBus.session, SD, unitPath(name), (px, e) => {
+        if (e || cancellable.is_cancelled())
             return;
-        px.connect('g-properties-changed', () => cb(px.ActiveState));
+        px.connectObject('g-properties-changed', () => cb(px.ActiveState), owner);
         cb(px.ActiveState);
     }, cancellable);
-    return p;
 }
 
 export const RecordTile = GObject.registerClass(
@@ -620,11 +657,11 @@ class BapirloRecordTile extends Tile {
         this._rec = 'inactive';
         this._replay = 'inactive';
         // transient units only exist while running; systemd still answers for the path
-        this._p1 = watchUnit('bapirlo-record.service', s => {
+        this._p1 = watchUnit('bapirlo-record.service', this, s => {
             this._rec = s;
             this._sync();
         }, this._cancel);
-        this._p2 = watchUnit('bapirlo-replay.service', s => {
+        this._p2 = watchUnit('bapirlo-replay.service', this, s => {
             this._replay = s;
             this._sync();
         }, this._cancel);
@@ -645,7 +682,7 @@ class BapirloRecordTile extends Tile {
     }
 
     activate() {
-        spawn([`${BIN}/bapirlo-record`, 'toggle']);
+        spawn([`${BIN}/bapirlo-record`, 'toggle'], {what: 'Screen recording'});
         if (!this.recording)
             this._cc.close();   // get the panel out of the first frames
     }
@@ -664,8 +701,8 @@ class BapirloRecordTile extends Tile {
             return l;
         };
         const recL = add('media-record-symbolic', '', () => this.activate());
-        const bufL = add('view-refresh-symbolic', '', () => spawn([`${BIN}/bapirlo-replay`, 'toggle']));
-        add('document-save-symbolic', 'Save last 30 s', () => spawn([`${BIN}/bapirlo-replay`, 'save']));
+        const bufL = add('view-refresh-symbolic', '', () => spawn([`${BIN}/bapirlo-replay`, 'toggle'], {what: 'Instant replay'}));
+        add('document-save-symbolic', 'Save last 30 s', () => spawn([`${BIN}/bapirlo-replay`, 'save'], {what: 'Saving the replay'}));
         add('folder-videos-symbolic', 'Open Videos folder', () => {
             spawnApp(['xdg-open', GLib.build_filenamev([HOME, 'Videos'])]);
             this._cc.close();
@@ -681,6 +718,8 @@ class BapirloRecordTile extends Tile {
 
     destroy() {
         this._cancel.cancel();
+        this._p1?.disconnectObject(this);
+        this._p2?.disconnectObject(this);
         super.destroy();
     }
 });
@@ -695,24 +734,19 @@ const LIMITS = [
     ['100', 'Travel · charge to 100%', 'battery-full-charging-symbolic', 'Full range for a day away from a plug'],
 ];
 
-function readSys(name) {
-    try {
-        const [ok, b] = GLib.file_get_contents(`${BAT_SYS}/${name}`);
-        return ok ? new TextDecoder().decode(b).trim() : '';
-    } catch {
-        return '';
-    }
-}
-
-export function batteryHealth() {
-    const full = Number(readSys('charge_full') || readSys('energy_full'));
-    const design = Number(readSys('charge_full_design') || readSys('energy_full_design'));
-    const unit = readSys('charge_full') ? 'Ah' : 'Wh';
+// read in parallel off the main loop: msi-ec answers from the embedded controller, which can stall
+export async function batteryHealth(cancellable = null) {
+    const names = ['charge_full', 'energy_full', 'charge_full_design', 'energy_full_design', 'cycle_count',
+        'charge_control_end_threshold'];
+    const vals = await Promise.all(names.map(n => Sys.readText(`${BAT_SYS}/${n}`, {cancellable})));
+    const v = Object.fromEntries(names.map((n, i) => [n, vals[i] ?? '']));
+    const full = Number(v.charge_full || v.energy_full);
+    const design = Number(v.charge_full_design || v.energy_full_design);
     return {
         pct: full > 0 && design > 0 ? Math.round(full / design * 100) : null,
-        full: full / 1e6, design: design / 1e6, unit,
-        cycles: Number(readSys('cycle_count')) || 0,   // this EC reports 0 = unknown
-        limit: readSys('charge_control_end_threshold'),
+        full: full / 1e6, design: design / 1e6, unit: v.charge_full ? 'Ah' : 'Wh',
+        cycles: Number(v.cycle_count) || 0,   // this EC reports 0 = unknown
+        limit: v.charge_control_end_threshold,
     };
 }
 
@@ -728,7 +762,19 @@ class BapirloBatteryTile extends Tile {
         this.insert_child_below(this._fill, this.button);
         this.insert_child_above(this._sweep, this._fill);
         this.connect('notify::width', () => this._layoutFill());
+        this._cancel = new Gio.Cancellable();
         this._attach();
+        this._refreshHealth();
+    }
+
+    // the last answer stays on show until the next one arrives
+    async _refreshHealth() {
+        const h = await batteryHealth(this._cancel);
+        if (this._cancel.is_cancelled())
+            return;
+        this._health = h;
+        this._sync();
+        this._detailFill?.();
     }
 
     _attach() {
@@ -745,6 +791,7 @@ class BapirloBatteryTile extends Tile {
 
     onOpen() {
         this._attach();
+        this._refreshHealth();
         this._animate(true);
     }
 
@@ -767,9 +814,12 @@ class BapirloBatteryTile extends Tile {
             return;
         const st = it._proxy?.State;
         this.face.title.text = `${Math.round(this._pct)}%`;
-        const limit = readSys('charge_control_end_threshold');
-        this.face.sub.text = (st === 1 ? 'Charging' : st === 4 ? 'Full' : st === 5 ? 'Plugged in' : 'On battery') +
-            (limit === '100' ? ' · Travel' : limit ? ` · limit ${limit}%` : '');
+        const limit = this._health?.limit ?? '';
+        // short enough for a wide tile: the limit only matters while plugged in
+        const capped = limit && limit !== '100' && [1, 4, 5].includes(st);
+        this.face.sub.text = capped
+            ? (st === 1 ? `Charging to ${limit}%` : `Held at ${limit}%`)
+            : st === 1 ? 'Charging' : st === 4 ? 'Full' : st === 5 ? 'Plugged in' : 'On battery';
         if (it.gicon)
             this.face.icon.gicon = it.gicon;
         this.setActive(this.charging);
@@ -827,18 +877,16 @@ class BapirloBatteryTile extends Tile {
             ['Level', `${Math.round(this._pct)}%`],
             [this.charging ? 'Time to full' : 'Time left', fmt(this.charging ? p?.TimeToFull : p?.TimeToEmpty)],
         ];
-        const h = batteryHealth();
-        if (h.pct !== null)
-            rows.push(['Health', `${h.pct}%  (${h.full.toFixed(2)} of ${h.design.toFixed(2)} ${h.unit})`]);
-        if (h.cycles > 0)
-            rows.push(['Charge cycles', `${h.cycles}`]);
-        for (const [k, v] of rows) {
+        const addRow = (parent, k, v) => {
             const r = new St.BoxLayout({style_class: 'bcc-kv'});
             r.add_child(label(k, 'bcc-kv-key'));
             r.add_child(new St.Widget({x_expand: true}));
             r.add_child(label(v, 'bcc-kv-val', false));
-            box.add_child(r);
-        }
+            parent.add_child(r);
+        };
+        rows.forEach(([k, v]) => addRow(box, k, v));
+        const healthBox = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL});
+        box.add_child(healthBox);
         box.add_child(label('CHARGE LIMIT', 'bcc-kv-key'));
         box.get_last_child().style = 'padding: 8px 10px 2px 10px; font-weight: 700;';
         const limitRows = LIMITS.map(([value, name, icon]) => {
@@ -857,8 +905,14 @@ class BapirloBatteryTile extends Tile {
         const note = new St.Label({style_class: 'bcc-note', text: ''});
         note.clutter_text.line_wrap = true;
         box.add_child(note);
-        this._limitSync = () => {
-            const now = readSys('charge_control_end_threshold');
+        this._detailFill = () => {
+            const h = this._health;
+            healthBox.destroy_all_children();
+            if (h?.pct !== null && h?.pct !== undefined)
+                addRow(healthBox, 'Health', `${h.pct}%  (${h.full.toFixed(2)} of ${h.design.toFixed(2)} ${h.unit})`);
+            if (h?.cycles > 0)
+                addRow(healthBox, 'Charge cycles', `${h.cycles}`);
+            const now = h?.limit ?? '';
             for (const [value, row, tick] of limitRows) {
                 tick.opacity = value === now ? 255 : 0;
                 if (value === now)
@@ -866,9 +920,11 @@ class BapirloBatteryTile extends Tile {
                 else
                     row.remove_style_pseudo_class('checked');
             }
-            note.text = LIMITS.find(l => l[0] === now)?.[3] ?? (now ? `Limit ${now}% (set elsewhere)` : 'No charge limit control (msi-ec not loaded?)');
+            note.text = !h ? 'Reading the battery…'
+                : LIMITS.find(l => l[0] === now)?.[3] ?? (now ? `Limit ${now}% (set elsewhere)` : 'No charge limit control (msi-ec not loaded?)');
         };
-        this._limitSync();
+        this._detailFill();
+        this._refreshHealth();
         const btn = new St.Button({style_class: 'bcc-row', can_focus: true, x_expand: true,
             child: label('Power settings…', 'bcc-row-label')});
         btn.connect('clicked', () => {
@@ -876,32 +932,20 @@ class BapirloBatteryTile extends Tile {
             this._cc.close();
         });
         box.add_child(btn);
-        return {title: 'Battery', gicon: it.gicon, actor: box, onClose: () => (this._limitSync = null)};
+        return {title: 'Battery', gicon: it.gicon, actor: box, onClose: () => (this._detailFill = null)};
     }
 
-    setLimit(value) {
-        if (!GLib.file_test(CHARGE_HELPER, GLib.FileTest.IS_EXECUTABLE)) {
-            Main.notify('Charge limit', 'The helper is not installed yet — run 1400-round14-install.sh');
-            return;
-        }
-        try {
-            const proc = Gio.Subprocess.new(['pkexec', CHARGE_HELPER, value],
-                Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
-            proc.wait_check_async(null, (p, r) => {
-                try {
-                    p.wait_check_finish(r);
-                } catch (e) {
-                    logError(e, 'bapirlo-cc: charge limit');
-                }
-                this._limitSync?.();
-                this._sync();
-            });
-        } catch (e) {
-            logError(e, 'bapirlo-cc: charge limit');
-        }
+    async setLimit(value) {
+        // a password prompt can sit open for as long as you like, so no limit here
+        const r = await spawn(['pkexec', CHARGE_HELPER, value], {what: 'Charge limit', slowMs: 0});
+        if (r.code === 127)
+            reportError('The charge limit helper is not installed: run 1400-round14-install.sh');
+        if (!this._cancel.is_cancelled())
+            this._refreshHealth();
     }
 
     destroy() {
+        this._cancel.cancel();
         if (this._sweepId)
             GLib.source_remove(this._sweepId);
         this._item?._proxy?.disconnectObject(this);
@@ -933,6 +977,10 @@ class BapirloStorageTile extends Tile {
         this._cancel = new Gio.Cancellable();
         Gio.File.new_for_path('/').query_filesystem_info_async('filesystem::free,filesystem::size',
             GLib.PRIORITY_DEFAULT, this._cancel, (f, res) => {
+                if (this._slowId) {
+                    GLib.source_remove(this._slowId);
+                    this._slowId = 0;
+                }
                 try {
                     const info = f.query_filesystem_info_finish(res);
                     this._free = info.get_attribute_uint64('filesystem::free');
@@ -948,6 +996,16 @@ class BapirloStorageTile extends Tile {
             this.face.sub.text = '…';
             this._detailText = 'Checking free space…';
         }
+        if (this._slowId)
+            GLib.source_remove(this._slowId);
+        this._slowId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 3000, () => {
+            this._slowId = 0;
+            if (this._size === undefined) {
+                this.face.sub.text = 'Not available';
+                this._detailText = "Couldn't read the free space on this drive.";
+            }
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _show() {
@@ -991,7 +1049,10 @@ class BapirloStorageTile extends Tile {
         };
         add('edit-clear-all-symbolic', 'Clean up (caches, old packages, logs)', l => {
             l.text = 'Cleaning… (asks for your password)';
-            spawn([`${BIN}/bapirlo-cleanup-now`]);
+            spawn([`${BIN}/bapirlo-cleanup-now`], {what: 'Clean up', slowMs: 0}).then(r => {
+                if (l.get_stage())
+                    l.text = r.ok ? 'Cleaned up' : 'Clean up (caches, old packages, logs)';
+            });
         });
         add('baobab-symbolic', 'Show what uses space', () => {
             spawnApp(['baobab', '/']);
@@ -1002,6 +1063,9 @@ class BapirloStorageTile extends Tile {
 
     destroy() {
         this._cancel?.cancel();
+        if (this._slowId)
+            GLib.source_remove(this._slowId);
+        this._slowId = 0;
         this._bar.disconnectObject(this);
         super.destroy();
     }
@@ -1085,6 +1149,8 @@ class BapirloMediaTile extends Tile {
 // AirPlay, Remote access, Live Captions, Vault, Live Wallpaper: a bin/ script (+ `args`) answers
 // `status` (exit 0 = on) and does `toggle`. The state is read only when the panel opens and shortly after a click — nothing
 // runs while the Control Centre is closed.
+const STATUS_LIMIT_MS = 4000;
+
 export const CommandTile = GObject.registerClass(
 class BapirloCommandTile extends Tile {
     _init(id, cc, {title, onTitle = title, icon, script, args = []}) {
@@ -1105,31 +1171,29 @@ class BapirloCommandTile extends Tile {
         this.face.title.text = on ? this._onTitle : this._title;
     }
 
-    onOpen() {
+    async onOpen() {
         this._cancel?.cancel();
-        this._cancel = new Gio.Cancellable();
-        let proc;
-        try {
-            proc = Gio.Subprocess.new([...this._cmd, 'status'],
-                Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
-        } catch {
+        const cancel = this._cancel = new Gio.Cancellable();
+        const r = await Sys.run([...this._cmd, 'status'], {timeoutMs: STATUS_LIMIT_MS, cancellable: cancel});
+        if (r.cancelled || cancel.is_cancelled())
+            return;
+        if (r.notFound) {
             this.reactive = false;
+            this.face.sub && (this.face.sub.text = 'Not installed');
             return;
         }
-        proc.wait_check_async(this._cancel, (p, res) => {
-            try {
-                p.wait_check_finish(res);
-                this._set(true);
-            } catch (e) {
-                if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
-                    this._set(false);
-            }
-        });
+        this._set(r.ok);
     }
 
-    activate() {
+    async activate() {
         this._set(!this._on);   // answer the click at once; the re-checks below correct it
-        spawn([...this._cmd, 'toggle']);
+        const r = await spawn([...this._cmd, 'toggle'], {what: this._title});
+        // "No timers while closed": a shut panel re-reads its state the next time it opens
+        if (this._gone || !this._cc.isOpen)
+            return;
+        if (!r.ok)
+            this.onOpen();
+        this._clearTimers();
         for (const ms of [1500, 4000]) {
             const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
                 this._timers.delete(id);
@@ -1140,10 +1204,21 @@ class BapirloCommandTile extends Tile {
         }
     }
 
-    destroy() {
+    onClose() {
         this._cancel?.cancel();
+        this._clearTimers();
+    }
+
+    _clearTimers() {
         for (const id of this._timers ?? [])
             GLib.source_remove(id);
+        this._timers?.clear();
+    }
+
+    destroy() {
+        this._gone = true;
+        this._cancel?.cancel();
+        this._clearTimers();
         super.destroy();
     }
 });
@@ -1156,22 +1231,13 @@ const STUDIO_DIR = GLib.build_filenamev([HOME, 'bapirlo-os', 'studio']);
 const STUDIO_PRESETS = GLib.build_filenamev([GLib.get_user_data_dir(), 'bapirlo', 'theme-studio', 'presets']);
 const STUDIO_ACTIVE = GLib.build_filenamev([GLib.get_user_state_dir(), 'bapirlo', 'studio', 'active.json']);
 
-function readJson(path) {
-    try {
-        const [, bytes] = GLib.file_get_contents(path);
-        return JSON.parse(new TextDecoder().decode(bytes));
-    } catch {
-        return null;
-    }
-}
-
 export const StudioTile = GObject.registerClass(
 class BapirloStudioTile extends Tile {
     _init(id, cc) {
         super._init(id, 'small', cc);
         this.face = buildFace(this);
         this.face.icon.icon_name = 'bapirlo-studio-symbolic';
-        this.face.title.text = 'Theme Studio';
+        this.face.title.text = 'Themes';   // one line, so its row matches the others
         this.expandable = true;
     }
 
@@ -1180,25 +1246,40 @@ class BapirloStudioTile extends Tile {
         this._cc.close();
     }
 
-    _presets() {
+    async _presets(cancellable) {
         const out = [{id: 'original', name: 'Original Kuro OS', created: Infinity}];
-        try {
-            const en = Gio.File.new_for_path(STUDIO_PRESETS).enumerate_children('standard::name',
-                Gio.FileQueryInfoFlags.NONE, null);
-            let info;
-            while ((info = en.next_file(null))) {
-                const p = readJson(GLib.build_filenamev([STUDIO_PRESETS, info.get_name(), 'preset.json']));
-                if (p?.id && p?.name)
-                    out.push(p);
-            }
-        } catch {}
+        const names = await Sys.listDir(STUDIO_PRESETS, {cancellable}) ?? [];
+        const all = await Promise.all(names.map(n =>
+            Sys.readJson(GLib.build_filenamev([STUDIO_PRESETS, n, 'preset.json']), {cancellable})));
+        out.push(...all.filter(p => p?.id && p?.name));
         return out.sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
     }
 
     buildDetail() {
         const box = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, style_class: 'bcc-list'});
-        const active = readJson(STUDIO_ACTIVE)?.preset ?? 'original';
-        for (const p of this._presets()) {
+        const wait = label('Loading your themes…', 'bcc-note', false);
+        box.add_child(wait);
+        const open = new St.Button({style_class: 'bcc-row', can_focus: true, x_expand: true});
+        const oi = new St.BoxLayout({x_expand: true});
+        oi.add_child(new St.Icon({icon_name: 'list-add-symbolic', style_class: 'bcc-row-icon'}));
+        oi.add_child(label('New theme from a wallpaper…', 'bcc-row-label'));
+        open.child = oi;
+        open.connect('clicked', () => this.activate());
+        box.add_child(open);
+        const cancel = new Gio.Cancellable();
+        this._fillPresets(box, wait, open, cancel);
+        return {title: 'Theme Studio', icon: 'bapirlo-studio-symbolic', actor: box, onClose: () => cancel.cancel()};
+    }
+
+    async _fillPresets(box, wait, open, cancel) {
+        const [state, presets] = await Promise.all([
+            Sys.readJson(STUDIO_ACTIVE, {cancellable: cancel}), this._presets(cancel),
+        ]);
+        if (cancel.is_cancelled())
+            return;
+        const active = state?.preset ?? 'original';
+        wait.destroy();
+        for (const p of presets) {
             const row = new St.Button({style_class: 'bcc-row', can_focus: true, x_expand: true});
             const inner = new St.BoxLayout({x_expand: true});
             inner.add_child(new St.Icon({icon_name: 'bapirlo-studio-symbolic', style_class: 'bcc-row-icon'}));
@@ -1210,18 +1291,10 @@ class BapirloStudioTile extends Tile {
             row.child = inner;
             row.connect('clicked', () => {
                 if (p.id !== active)
-                    spawn([`${STUDIO_DIR}/bapirlo-studio`, 'apply', p.id]);
+                    spawn([`${STUDIO_DIR}/bapirlo-studio`, 'apply', p.id], {what: 'Applying the theme', slowMs: 0});
                 this._cc.close();
             });
-            box.add_child(row);
+            box.insert_child_below(row, open);
         }
-        const open = new St.Button({style_class: 'bcc-row', can_focus: true, x_expand: true});
-        const oi = new St.BoxLayout({x_expand: true});
-        oi.add_child(new St.Icon({icon_name: 'list-add-symbolic', style_class: 'bcc-row-icon'}));
-        oi.add_child(label('New theme from a wallpaper…', 'bcc-row-label'));
-        open.child = oi;
-        open.connect('clicked', () => this.activate());
-        box.add_child(open);
-        return {title: 'Theme Studio', icon: 'bapirlo-studio-symbolic', actor: box};
     }
 });

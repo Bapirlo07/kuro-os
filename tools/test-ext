@@ -4,8 +4,19 @@
 #   tools/test-ext UUID                 a window on your desktop (mutter-devkit); close it to finish
 #   tools/test-ext UUID --headless      no window: load it, report state and errors, exit 0 if fine
 #   ... --seconds N    how long to watch (headless, default 10)    --with UUID2  load another extension too
-#   ... --keep         leave the shell running (headless) and print how to drive it
+#   ... --keep         leave the shell running (headless), print its folder as T=..., drive it with media-widget/test/drive.sh
+#   tools/test-ext --stop T    stop a kept shell and remove its folder
 set -uo pipefail
+if [ "${1:-}" = --stop ]; then
+  T=${2:?usage: tools/test-ext --stop T}
+  PID=$(cat "$T/session.pid" 2>/dev/null)
+  [ -n "$PID" ] && pkill -TERM -s "$PID" 2>/dev/null
+  sleep 1
+  [ -n "$PID" ] && pkill -KILL -s "$PID" 2>/dev/null
+  for m in "$T/run/doc" "$T/run/gvfs"; do [ -d "$m" ] && fusermount3 -uz "$m" 2>/dev/null; done
+  rm -rf "$T" 2>/dev/null
+  exit 0
+fi
 UUID=${1:?usage: tools/test-ext UUID [--headless] [--seconds N] [--with UUID2] [--keep]}; shift
 HEADLESS=0 SECONDS_WATCH=10 KEEP=0 WITH=()
 while [ $# -gt 0 ]; do
@@ -64,6 +75,7 @@ exec gnome-shell ${ARGS[*]} > '$T/shell.log' 2>&1
 IN
 setsid dbus-run-session -- bash "$T/inner" > "$T/bus.log" 2>&1 &
 PID=$!
+echo "$PID" > "$T/session.pid"
 if [ "$HEADLESS" = 0 ]; then
   echo "Test window running. Log: $T/shell.log  (close the window to finish)"
   wait "$PID"; RC=$?
@@ -78,7 +90,7 @@ STATE=$(ev "const e = Main.extensionManager.lookup('$UUID'); return [e?.state ??
 echo "state: $STATE  (1 = active)"
 ERR=$(grep -E "JS ERROR|TypeError|ReferenceError|SyntaxError" "$T/shell.log" | grep -E "${UUID%%@*}|$UUID" | head -10)
 [ -n "$ERR" ] && { echo "✘ errors:"; echo "$ERR"; }
-if [ "$KEEP" = 1 ]; then echo "still running. T=$T  drive with: T=$T bash media-widget/test/drive.sh eval 'JS'"; trap - EXIT; fi
+if [ "$KEEP" = 1 ]; then echo "T=$T"; trap - EXIT; fi
 case $STATE in *"[1,"*) ok=1 ;; *) ok=0 ;; esac
 [ "$ok" = 1 ] && [ -z "$ERR" ] && { echo "✓ $UUID loaded clean"; exit 0; }
 exit 1
