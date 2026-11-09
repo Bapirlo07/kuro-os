@@ -2,6 +2,9 @@
 
 Newest first. One entry per piece of work: date, agent, branch, what changed and what the user will notice.
 
+## 2026-11-09, Claude, claude/agents-one-session
+Nothing changes on the desktop. `AGENTS.md` gains a rule: one agent session per worktree at a time, and any extra session makes its own new worktree and branch first. It follows the 2026-11-09 mix-up, where a branch switch by one session moved another session's commit onto `claude/kuro-settings`.
+
 ## 2026-11-06, Claude, claude/stability-ui
 You will notice:
 - **Control Centre:** when something fails you get a red line saying what happened, instead of nothing. It can't freeze the desktop if a page or tile misbehaves. Slightly stronger text contrast, visible keyboard focus, and the battery subtitle no longer cuts off. The Theme Studio tile now reads "Themes" so its row matches the others.
