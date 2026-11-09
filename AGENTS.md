@@ -14,6 +14,11 @@ run files from that folder. Editing or merging there changes the desktop right a
 | Codex | `~/bapirlo-os-codex` | `codex/<topic>` |
 
 - Work only in your own worktree and on your own branches. Never open, edit or commit in the other agent's worktree or branch.
+- **One agent session per worktree at a time.** A branch switch in a shared worktree moves the other session's edits and
+  commits onto the wrong branch: on 2026-11-09 a system-update session's commit landed on `claude/kuro-settings` that way.
+  Any extra session makes its own new worktree and branch first, for example
+  `git -C ~/bapirlo-os-claude worktree add ~/bapirlo-os-claude-<topic> -b claude/<topic> main`, works only there, and removes it
+  when its branch is merged (`git worktree remove`). The same goes for Codex (`~/bapirlo-os-codex-<topic>`).
 - Never edit `main` or anything in `~/bapirlo-os` directly. The pre-commit hook refuses commits on `main`.
 - Never install into the live system: no round scripts, no copying into `~/.local`, no `gnome-extensions enable`, no `gsettings set`, no `dconf write`, no `systemctl --user` changes against the real session. Only `bapirlo-apply` puts things live.
 - Never push unless the owner asks. The repo is public: no secrets, personal data or fan art. The wallpaper art is third-party and is never committed.

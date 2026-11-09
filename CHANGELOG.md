@@ -13,6 +13,8 @@ Under the hood: `bin/bapirlo-apply` blocks SIGINT, SIGTERM and SIGHUP for the wh
 - Ctrl+C, a closed terminal and a kill are recorded too. If one happens after the merge, the apply now rolls itself back.
 - A new apply refuses to start if the log can't be written. Rollback and verify still work, so a full disk can't block getting back.
 - What you type at the confirmation prompt is never logged, in case it's a password typed at the wrong prompt.
+## 2026-11-09, Claude, claude/agents-one-session
+Nothing changes on the desktop. `AGENTS.md` gains a rule: one agent session per worktree at a time, and any extra session makes its own new worktree and branch first. It follows the 2026-11-09 mix-up, where a branch switch by one session moved another session's commit onto `claude/kuro-settings`.
 
 ## 2026-11-06, Claude, claude/stability-ui
 You will notice:
