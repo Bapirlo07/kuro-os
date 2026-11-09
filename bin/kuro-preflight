@@ -115,6 +115,9 @@ def after():
     rc, st = run("dkms", "status")
     kernels = sorted(os.listdir("/usr/lib/modules")) if os.path.isdir("/usr/lib/modules") else []
     kernels = [k for k in kernels if os.path.exists(f"/usr/lib/modules/{k}/modules.dep")]
+    # A kernel the update just replaced keeps its module folder until reboot (so the running
+    # system can still load modules) but no package owns it any more: not a kernel you'll boot.
+    kernels = [k for k in kernels if owner(f"/usr/lib/modules/{k}/vmlinuz")]
     mods = sorted({l.split(",")[0].strip() for l in st.splitlines() if "," in l})
     for k in kernels:
         for m in mods:
@@ -143,7 +146,6 @@ def main():
         print(f"  {D}Safety check: nothing to update.{N}")
         return 0
     print(f"  {B}Safety check{N} {D}— {len(pk)} package(s) to update{N}")
-    hold = False
     worry = False
     shell_now = run("gnome-shell", "--version")[1]
     cur = major(re.search(r"(\d+)", shell_now).group(1)) if re.search(r"(\d+)", shell_now) else 0
