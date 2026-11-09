@@ -15,6 +15,10 @@ Under the hood: `bin/bapirlo-apply` blocks SIGINT, SIGTERM and SIGHUP for the wh
 - What you type at the confirmation prompt is never logged, in case it's a password typed at the wrong prompt.
 ## 2026-11-09, Claude, claude/agents-one-session
 Nothing changes on the desktop. `AGENTS.md` gains a rule: one agent session per worktree at a time, and any extra session makes its own new worktree and branch first. It follows the 2026-11-09 mix-up, where a branch switch by one session moved another session's commit onto `claude/kuro-settings`.
+## 2026-11-09, Claude, claude/preflight-dkms
+You will notice: after a kernel update, `kuro-preflight --after` (run by Bapirlo update) no longer warns that msi-ec and vboxhost aren't built for the kernel you're still running. That kernel's module folder stays until you reboot, but no package owns it any more, so it's not a kernel you'll boot.
+
+Under the hood: `bin/kuro-preflight` checks DKMS only for kernels whose `vmlinuz` a package owns. If pacman can't name an owner for any of them, it checks them all rather than give a false all-clear. Written by the system-update session on 2026-11-09 and moved here from `claude/kuro-settings`, where it landed by mistake. New test `tests/preflight-after.py` (in `tests/run-all`).
 
 ## 2026-11-06, Claude, claude/stability-ui
 You will notice:
