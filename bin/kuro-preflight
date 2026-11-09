@@ -117,7 +117,9 @@ def after():
     kernels = [k for k in kernels if os.path.exists(f"/usr/lib/modules/{k}/modules.dep")]
     # A kernel the update just replaced keeps its module folder until reboot (so the running
     # system can still load modules) but no package owns it any more: not a kernel you'll boot.
-    kernels = [k for k in kernels if owner(f"/usr/lib/modules/{k}/vmlinuz")]
+    owned = [k for k in kernels if owner(f"/usr/lib/modules/{k}/vmlinuz")]
+    # if pacman can't name an owner for any of them, check them all: a needless warning beats a false all-clear
+    kernels = owned or kernels
     mods = sorted({l.split(",")[0].strip() for l in st.splitlines() if "," in l})
     for k in kernels:
         for m in mods:
