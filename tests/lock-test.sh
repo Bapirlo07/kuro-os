@@ -7,18 +7,23 @@ S=$(mktemp -d "${TMPDIR:-/tmp}/kuro-locktest-XXXXXX"); trap 'rm -rf "$S"' EXIT
 cp "$TOP/bin/bapirlo-lockd" "$S/lockd"
 mkdir "$S/bin"
 printf '#!/bin/sh\necho "$*" >> "%s/notified"\n' "$S" > "$S/bin/notify-send"
-printf '#!/bin/sh\nexit 1\n' > "$S/bin/dm-tool"
+# dm-tool says "done" without locking anything: it must not count (GDM has no dm-tool lock)
+printf '#!/bin/sh\necho "$*" >> "%s/dmtool"\nexit 0\n' "$S" > "$S/bin/dm-tool"
 chmod +x "$S/bin/"*
 cat > "$S/fake.py" <<'PY'
 import sys
 from gi.repository import Gio, GLib
 mode, calls = sys.argv[1], sys.argv[2]
+if mode != "impostor":      # the real one is the gnome-shell process; a stand-in can't pass for it
+    import ctypes
+    ctypes.CDLL(None).prctl(15, b"gnome-shell", 0, 0, 0)     # PR_SET_NAME
+# impostor: some other program owns the name and says the screen is locked
 # good: Lock works. stuck: Lock is accepted but nothing locks. hang: Lock is never answered and nothing locks.
 # locked: already locked, and Lock is never answered. slow: Lock is never answered, the screen locks after 6 s.
 # busy: the shell answers nothing for 3 s, then the screen is locked.
 XML = """<node><interface name="org.gnome.ScreenSaver"><method name="Lock"/>
 <method name="GetActive"><arg type="b" direction="out"/></method></interface></node>"""
-active = [mode == "locked"]
+active = [mode in ("locked", "impostor")]
 kept = []
 def later(seconds, fn):
     GLib.timeout_add(int(seconds * 1000), lambda: (fn(), False)[1])
@@ -49,12 +54,12 @@ print("up", flush=True)
 GLib.MainLoop().run()
 PY
 scenario() {  # scenario MODE: runs lockd --lock-now, prints "<exit> <notified?>"; leaves Lock calls in $S/calls, seconds in $S/took
-  rm -f "$S/notified" "$S/calls"
+  rm -f "$S/notified" "$S/calls" "$S/dmtool"
   local t0=$SECONDS
   mkdir -p "$S/run"; chmod 700 "$S/run"
   XDG_RUNTIME_DIR=$S/run dbus-run-session -- bash -c '
     if [ "$1" != none ]; then python3 "$2/fake.py" "$1" "$2/calls" > /dev/null & f=$!; sleep 0.5; fi
-    env -u XDG_SESSION_PATH PATH="$2/bin:$PATH" python3 "$2/lockd" --lock-now > "$2/log" 2>&1
+    XDG_SESSION_PATH=/org/freedesktop/DisplayManager/Session0 PATH="$2/bin:$PATH" python3 "$2/lockd" --lock-now > "$2/log" 2>&1
     rc=$?; [ -n "${f:-}" ] && kill $f
     exit $rc' _ "$1" "$S"
   local rc=$?
@@ -74,4 +79,10 @@ expect "already locked: returns at once" "$([ "$(cat "$S/took")" -le 2 ] && echo
 # a lock screen that takes longer than a D-Bus call may wait
 expect "locks after 6 s, Lock never answered: success, no alarm" "$(scenario slow)" "0 silent"
 expect "a shell too busy to answer for 3 s: success, no alarm" "$(scenario busy)" "0 silent"
+# Codex finding 21: only GNOME's own state counts, never a reply or an exit code
+expect "dm-tool says done but GNOME didn't lock: failure, and you are told" "$(scenario stuck)" "1 told"
+expect "dm-tool is never asked" "$([ -e "$S/dmtool" ] && echo asked || echo no)" "no"
+expect "nothing to lock with, dm-tool says done: failure, and you are told" "$(scenario none)" "1 told"
+expect "a stand-in says the screen is locked: not trusted, you are told" "$(scenario impostor)" "1 told"
+expect "a LightDM session path in the environment changes nothing" "$(scenario good)" "0 silent"
 exit $fails
