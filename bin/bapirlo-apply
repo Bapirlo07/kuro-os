@@ -234,21 +234,60 @@ def restore_exts(backup):
             shutil.rmtree(EXT_DIR / uuid, ignore_errors=True)
 
 
+STOP_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+rolling_back = False
+
+
+def hold_signals():
+    """Stop signals wait until let go. Programs started meanwhile (git, gnome-extensions) inherit this, so they can't
+    be cut short either. SIGKILL can't be held: a rollback cut short by it is finished by running --rollback again."""
+    signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+
+
 def rollback(info, why):
-    say(f"ROLLING BACK: {why}")
-    head = git("rev-parse", "HEAD")
-    if head != info["pre"]:
+    """Put main and the extensions back. Nothing can interrupt it, and it can be run again: anything that didn't
+    finish keeps the apply pending, so `bapirlo-apply --rollback` finishes the job."""
+    global rolling_back
+    rolling_back = True
+    hold_signals()
+    failed = []
+
+    def step(what, fn):
+        try:
+            fn()
+        except (SystemExit, Exception) as e:          # git() and sh() stop with SystemExit: go on with the rest
+            failed.append(what)
+            log(f"rollback step failed: {what}: {e}")
+
+    def reset_main():
+        head = git("rev-parse", "HEAD")
+        if head == info["pre"]:
+            return
         git("update-ref", f"refs/bapirlo/rolled-back/{int(time.time())}", head)
         if git("status", "--porcelain"):
             note("!! ~/bapirlo-os has uncommitted changes: saving them in a stash first")
             git("stash", "push", "-u", "-m", "bapirlo-apply rollback")
         git("reset", "--hard", info["pre"])
-    restore_exts(info["backup"])
-    PENDING.unlink(missing_ok=True)
-    note(f"main is back at {info['pre'][:8]} and the extensions are restored.")
-    if info.get("js"):
-        note("Log out and in so GNOME Shell drops the bad code.")
-    note(f"Last resort: Timeshift snapshot '{info.get('snapshot', '')}'.")
+
+    try:
+        say(f"ROLLING BACK: {why}")
+        step("putting main back", reset_main)
+        step("restoring the extensions", lambda: restore_exts(info["backup"]))
+        if failed:
+            note(f"!! rollback not finished ({', '.join(failed)}): still pending. Run: bapirlo-apply --rollback")
+        else:
+            PENDING.unlink(missing_ok=True)
+            note(f"main is back at {info['pre'][:8]} and the extensions are restored.")
+            if info.get("js"):
+                note("Log out and in so GNOME Shell drops the bad code.")
+        note(f"Last resort: Timeshift snapshot '{info.get('snapshot', '')}'.")
+    finally:
+        # take whatever arrived meanwhile off the queue and record it, then let go: nothing held can stop us after all
+        while (got := signal.sigtimedwait(STOP_SIGNALS, 0)) is not None:
+            log(f"{signal_name(got.si_signo)} during the rollback: ignored, the rollback finished first")
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+        rolling_back = False
+    return not failed
 
 
 def check_logs(info, since, known):
@@ -419,12 +458,20 @@ class LoggedParser(argparse.ArgumentParser):
         super().error(message)
 
 
+def signal_name(num):
+    return {signal.SIGINT: "Ctrl+C", signal.SIGHUP: "the terminal closing"}.get(num, signal.Signals(num).name)
+
+
 def on_signal(num, _frame):
     """Ctrl+C, a closed terminal, a kill: say so. Raising here also lets an apply that's past the merge roll itself back."""
     if num == signal.SIGHUP:    # the terminal is gone: printing to it would crash the rollback
         null = open(os.devnull, "w")
         sys.stdout = sys.stderr = null
-    name = {signal.SIGINT: "Ctrl+C", signal.SIGHUP: "the terminal closing"}.get(num, signal.Signals(num).name)
+    name = signal_name(num)
+    if rolling_back:
+        log(f"{name} during the rollback: ignored, the rollback finished first")
+        return
+    hold_signals()      # a second one waits: the rollback this stop may start must not be cut short
     die(f"stopped by {name}")
 
 
@@ -469,8 +516,7 @@ def main():
     if a.rollback:
         if not PENDING.exists():
             die("nothing pending to roll back. An older apply: use its Timeshift snapshot, or git revert on a branch.")
-        rollback(json.loads(PENDING.read_text()), "you asked")
-        return 0
+        return 0 if rollback(json.loads(PENDING.read_text()), "you asked") else 1
     if not a.branch:
         ap.print_help()
         return 2

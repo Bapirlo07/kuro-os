@@ -27,6 +27,7 @@ cat > "$S/bin/gnome-extensions" <<'X'
 #!/bin/bash
 case $1 in
   info) echo "State: ACTIVE";;
+  disable) if [ "${SIM_SIGNALS:-}" = 1 ]; then kill -INT $PPID; kill -INT $PPID; kill -TERM $PPID; sleep 0.3; fi;;
   enable) [ "${SIM_BOOM:-}" = 1 ] && echo "JS ERROR: TypeError: boom in $2" >> "$SIM/journal";;
 esac; exit 0
 X
@@ -158,6 +159,37 @@ grep -q "can't write" "$S/out"; ok $? "and it says why"
 is "$(head_)" = "$pre"; ok $? "main untouched"
 "$A" --verify > "$S/out" 2>&1; ok $? "verify still runs"
 rm -f "$R/logs"; mv "$S/logs-saved" "$R/logs"
+
+echo "14. Ctrl+C twice and a kill during the rollback: it finishes anyway, and says so (Codex finding 22)"
+mk sig-login "$JS" '// sim-sig-login'
+pre=$(head_); run sig-login; ok $? "applied"
+echo 4000 > "$S/shellpid"; echo "JS ERROR: TypeError: y is undefined at login" > "$S/journal"
+SIM_SIGNALS=1 "$A" --verify > "$S/out" 2>&1; is $? != 0; ok $? "verify fails"
+is "$(head_)" = "$pre"; ok $? "main is back"
+grep -q sim-sig-login "$EXT/$U/ui.js"; is $? != 0; ok $? "extension restored despite the signals"
+is ! -f "$H/.local/state/bapirlo/apply/pending.json"; ok $? "nothing left pending"
+V=$(grep 'checking this login for sig-login' "$L" | tail -1 | sed 's/.*\[\([0-9]*\)\].*/\1/')
+grep -q "\[$V\] Ctrl+C during the rollback: ignored" "$L"; ok $? "the Ctrl+C is logged as ignored"
+grep -q "\[$V\] SIGTERM during the rollback: ignored" "$L"; ok $? "the kill is logged as ignored"
+grep -q "\[$V\] main is back at" "$L"; ok $? "the rollback logs that it finished"
+grep -q "\[$V\] STOPPED: stopped by" "$L"; is $? != 0; ok $? "and nothing stopped it"
+: > "$S/journal"
+
+echo "15. A rollback step that fails keeps it pending; --rollback finishes it"
+[ -f "$H/.local/state/bapirlo/apply/pending.json" ] && "$A" --rollback > /dev/null 2>&1     # independent of 14
+mk part-login "$JS" '// sim-part-login'
+pre=$(head_); run part-login; ok $? "applied"
+chmod a-w "$EXT/$U"
+echo 5000 > "$S/shellpid"; echo "JS ERROR: TypeError: z is undefined at login" > "$S/journal"
+"$A" --verify > "$S/out" 2>&1; is $? != 0; ok $? "verify fails"
+is "$(head_)" = "$pre"; ok $? "main is back"
+is -f "$H/.local/state/bapirlo/apply/pending.json"; ok $? "still pending: the extensions couldn't be restored"
+grep -q 'rollback not finished' "$S/out"; ok $? "and it says to run --rollback"
+chmod u+w "$EXT/$U"; : > "$S/journal"
+"$A" --rollback > "$S/out" 2>&1; ok $? "--rollback finishes it"
+grep -q sim-part-login "$EXT/$U/ui.js"; is $? != 0; ok $? "extension restored"
+is ! -f "$H/.local/state/bapirlo/apply/pending.json"; ok $? "nothing left pending"
+is "$(head_)" = "$pre"; ok $? "main still back"
 
 echo; echo "$pass passed, $bad failed"
 [ "$bad" = 0 ]
