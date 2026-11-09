@@ -19,6 +19,16 @@ Nothing changes on the desktop. `AGENTS.md` gains a rule: one agent session per 
 You will notice: after a kernel update, `kuro-preflight --after` (run by Bapirlo update) no longer warns that msi-ec and vboxhost aren't built for the kernel you're still running. That kernel's module folder stays until you reboot, but no package owns it any more, so it's not a kernel you'll boot.
 
 Under the hood: `bin/kuro-preflight` checks DKMS only for kernels whose `vmlinuz` a package owns. If pacman can't name an owner for any of them, it checks them all rather than give a false all-clear. Written by the system-update session on 2026-11-09 and moved here from `claude/kuro-settings`, where it landed by mistake. New test `tests/preflight-after.py` (in `tests/run-all`).
+## 2026-11-07, Claude, claude/lock-false-alarm
+You will notice:
+- **No more false "Screen NOT locked" alarms.** Closing the lid on a screen that's already locked raised that critical warning twice, while the screen was locked. It now only appears when the screen really didn't lock within 10 s.
+- **Less delay when the lid closes.** The lock daemon no longer holds up sleep for about 5 s on a screen that's already locked. A slow lock screen, or a shell too busy to answer for a moment, no longer raises the alarm either.
+
+- **Only GNOME's word counts** (Codex findings 21 and 24). The LightDM and dm-tool paths are gone: their reply or exit code was taken as proof the screen locked. The screen now counts as locked only when GNOME Shell's own lock state says so, and only if the answer comes from GNOME Shell itself, on `org.gnome.Shell.ScreenShield`. (`org.gnome.ScreenSaver` is a separate gjs process in GNOME 51 that only forwards there.) The process isn't trusted by its name, which any program can set: it must be running `/usr/bin/gnome-shell`, as you, in your user manager's `org.gnome.Shell@` service, while you have a graphical login session. lockd checks this through the process handle D-Bus provides, so a reused process ID can't fool it, then asks that exact connection whether the screen is locked.
+
+Under the hood: `bin/bapirlo-lockd` returns at once if GNOME is already locked. It no longer waits on `Lock()`'s reply, which the log suggests never comes on a locked screen and which can come late on a slow one; it sends the request and watches `GetActive`, which also tolerates a shell too busy to answer for a moment. `tests/lock-test.sh`'s fake GNOME can now hang, lock late, freeze and already be locked; it always answered at once before, which is why the tests missed this.
+
+Not tested: a real GNOME lock screen. A sealed shell uses the real system bus, so locking one could set the real session's locked flag; the fix relies on the fake and on the real log. Closing the lid without pressing Super+L first has no real run in the log either.
 
 ## 2026-11-06, Claude, claude/stability-ui
 You will notice:
