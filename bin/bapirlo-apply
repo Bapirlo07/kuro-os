@@ -16,17 +16,23 @@ a plain `git merge` would be live before there is a snapshot.
 
 GNOME Shell keeps an extension's JavaScript until you log out, so a reload only proves CSS and files: new JS first
 runs at the next login. That is what --verify is for. It rolls back too.
+
+Every run is written to ~/bapirlo-os/logs/apply.log (git-ignored): the command, the time, each step, the output of the
+checks, and exactly why it stopped if it stopped. Nothing is ever silent, including Ctrl+C or a closed terminal.
 """
 import argparse
 import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
 
 HOME = Path.home()
@@ -40,15 +46,58 @@ BUSY = ["pacman", "paru", "yay", "pamac", "pamac-daemon", "makepkg", "timeshift"
 LOCK_FILES = ["/var/lib/pacman/db.lck"]
 ERR = re.compile(r"JS ERROR|TypeError|ReferenceError|SyntaxError|Extension .* had error|Gjs-CRITICAL|SIGSEGV|segfault")
 SETTLE_SECONDS = 10
+LOG_FILE = REPO / "logs/apply.log"
+LOG_MAX_BYTES = 2_000_000
+log_works = True
+
+
+def log(msg):
+    """One or more lines in the log. A log that can't be written is shown, and blocks a new apply, but never a rollback."""
+    global log_works
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    text = "".join(f"{stamp} [{os.getpid()}] {line}\n" for line in (str(msg).splitlines() or [""]))
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > LOG_MAX_BYTES:
+            os.replace(LOG_FILE, LOG_FILE.with_name("apply.log.1"))
+        with open(LOG_FILE, "a") as f:
+            f.write(text)
+    except OSError as e:
+        if log_works:
+            print(f"!! can't write {LOG_FILE}: {e}", file=sys.stderr, flush=True)
+        log_works = False
 
 
 def say(msg):
     print(f"== {msg}", flush=True)
+    log(f"step: {msg}")
+
+
+def note(msg):
+    print(msg, flush=True)
+    log(msg)
 
 
 def die(msg):
+    log(f"STOPPED: {msg}")
     print(f"✘ {msg}", file=sys.stderr, flush=True)
+    if log_works:
+        print(f"  (logged in {LOG_FILE})", file=sys.stderr, flush=True)
     sys.exit(1)
+
+
+def logged_run(cmd, cwd=REPO):
+    """Run a command, showing its output as it comes and keeping it in the log. Returns (exit code, output lines)."""
+    log(f"running: {shlex.join(map(str, cmd))}")
+    p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    lines = []
+    for line in p.stdout:
+        print(line, end="", flush=True)
+        log(f"  | {line.rstrip()}")
+        lines.append(line.rstrip())
+    rc = p.wait()
+    log(f"finished with exit {rc}")
+    return rc, lines
 
 
 def sh(*cmd, check=True, cwd=REPO, quiet=True):
@@ -185,21 +234,60 @@ def restore_exts(backup):
             shutil.rmtree(EXT_DIR / uuid, ignore_errors=True)
 
 
+STOP_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+rolling_back = False
+
+
+def hold_signals():
+    """Stop signals wait until let go. Programs started meanwhile (git, gnome-extensions) inherit this, so they can't
+    be cut short either. SIGKILL can't be held: a rollback cut short by it is finished by running --rollback again."""
+    signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+
+
 def rollback(info, why):
-    say(f"ROLLING BACK: {why}")
-    head = git("rev-parse", "HEAD")
-    if head != info["pre"]:
+    """Put main and the extensions back. Nothing can interrupt it, and it can be run again: anything that didn't
+    finish keeps the apply pending, so `bapirlo-apply --rollback` finishes the job."""
+    global rolling_back
+    rolling_back = True
+    hold_signals()
+    failed = []
+
+    def step(what, fn):
+        try:
+            fn()
+        except (SystemExit, Exception) as e:          # git() and sh() stop with SystemExit: go on with the rest
+            failed.append(what)
+            log(f"rollback step failed: {what}: {e}")
+
+    def reset_main():
+        head = git("rev-parse", "HEAD")
+        if head == info["pre"]:
+            return
         git("update-ref", f"refs/bapirlo/rolled-back/{int(time.time())}", head)
         if git("status", "--porcelain"):
-            print("!! ~/bapirlo-os has uncommitted changes: saving them in a stash first")
+            note("!! ~/bapirlo-os has uncommitted changes: saving them in a stash first")
             git("stash", "push", "-u", "-m", "bapirlo-apply rollback")
         git("reset", "--hard", info["pre"])
-    restore_exts(info["backup"])
-    PENDING.unlink(missing_ok=True)
-    print(f"main is back at {info['pre'][:8]} and the extensions are restored.")
-    if info.get("js"):
-        print("Log out and in so GNOME Shell drops the bad code.")
-    print(f"Last resort: Timeshift snapshot '{info.get('snapshot', '')}'.")
+
+    try:
+        say(f"ROLLING BACK: {why}")
+        step("putting main back", reset_main)
+        step("restoring the extensions", lambda: restore_exts(info["backup"]))
+        if failed:
+            note(f"!! rollback not finished ({', '.join(failed)}): still pending. Run: bapirlo-apply --rollback")
+        else:
+            PENDING.unlink(missing_ok=True)
+            note(f"main is back at {info['pre'][:8]} and the extensions are restored.")
+            if info.get("js"):
+                note("Log out and in so GNOME Shell drops the bad code.")
+        note(f"Last resort: Timeshift snapshot '{info.get('snapshot', '')}'.")
+    finally:
+        # take whatever arrived meanwhile off the queue and record it, then let go: nothing held can stop us after all
+        while (got := signal.sigtimedwait(STOP_SIGNALS, 0)) is not None:
+            log(f"{signal_name(got.si_signo)} during the rollback: ignored, the rollback finished first")
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+        rolling_back = False
+    return not failed
 
 
 def check_logs(info, since, known):
@@ -214,6 +302,8 @@ def check_logs(info, since, known):
 
 
 def apply(branch, dry):
+    if not log_works:
+        die(f"can't write {LOG_FILE}: fix that first, so this apply is on record. Nothing was changed.")
     if not sys.stdin.isatty():
         die("run this yourself in a terminal: it needs you to confirm and to type your sudo password.")
     if git("rev-parse", "--show-toplevel") != str(REPO):
@@ -248,22 +338,26 @@ def apply(branch, dry):
             js = [u for u, d in touched.items() if uses_js(d, changed, co)]
             say(f"{len(changed)} files, extensions: {', '.join(touched) or 'none'}")
             say("tools/check on the merged result")
-            if subprocess.run([str(co / "tools/check"), "--base", pre], cwd=co).returncode:
-                die("check failed: nothing was changed")
+            rc, out = logged_run([str(co / "tools/check"), "--base", pre], cwd=co)
+            if rc:
+                failed = "; ".join(x.strip() for x in out if x.startswith("[FAIL]") or x.startswith("RESULT")) or f"exit {rc}"
+                die(f"check failed: nothing was changed. {failed}")
             for uuid in touched:
                 say(f"loading {uuid} in an isolated GNOME Shell")
-                if subprocess.run([str(co / "tools/test-ext"), uuid, "--headless", "--seconds", "6"], cwd=co).returncode:
+                if logged_run([str(co / "tools/test-ext"), uuid, "--headless", "--seconds", "6"], cwd=co)[0]:
                     die(f"{uuid} fails in the isolated shell: nothing was changed")
             scripts = [f for f in changed if re.fullmatch(r"\d+-[^/]+\.sh", f)]
             sudo_scripts = [f for f in changed if f.endswith((".sh",)) and re.search(r"limine|grub|gdm|lightdm|plymouth|fstab", f)]
             if sudo_scripts:
-                print(f"!! touches boot/login files: {', '.join(sudo_scripts)} (they are NOT run by this script)")
+                note(f"!! touches boot/login files: {', '.join(sudo_scripts)} (they are NOT run by this script)")
             if dry:
-                print(f"DRY RUN passed: {branch} would change {len(changed)} files. Nothing was changed.")
+                note(f"DRY RUN passed: {branch} would change {len(changed)} files. Nothing was changed.")
                 return 0
+            log(f"asking you to confirm {branch}")
             answer = input(f"Put {branch} live? Type its name to confirm: ").strip()
-            if answer != branch:
-                die("not confirmed: nothing was changed")
+            if answer != branch:    # what was typed isn't logged: it could be a password typed at the wrong prompt
+                die(f"not confirmed: the text typed wasn't {branch}. Nothing was changed.")
+            log("confirmed")
 
             busy = package_manager_busy()
             if busy:
@@ -271,8 +365,10 @@ def apply(branch, dry):
             say("Timeshift snapshot (needs your password)")
             stamp = time.strftime("%Y%m%d-%H%M%S")
             comment = f"bapirlo-apply {branch} {stamp}"
-            if subprocess.run(["sudo", "timeshift", "--create", "--comments", comment, "--tags", "O"]).returncode:
-                die("no snapshot, so no change: nothing was changed")
+            rc = subprocess.run(["sudo", "timeshift", "--create", "--comments", comment, "--tags", "O"]).returncode
+            if rc:
+                die(f"no snapshot (sudo timeshift exit {rc}), so no change: nothing was changed")
+            log(f"snapshot made: {comment}")
 
             backup = BACKUPS / f"{stamp}-apply"
             backup.mkdir(parents=True)
@@ -292,6 +388,7 @@ def apply(branch, dry):
             try:
                 say("merging into main")
                 git("merge", "--ff-only", merged)
+                log(f"main moved {pre[:8]} -> {merged[:8]}")
                 new = [u for u in touched if u in absent]
                 for uuid, rel in touched.items():
                     if uuid in new:
@@ -300,7 +397,7 @@ def apply(branch, dry):
                     install_ext(REPO / rel, uuid)
                     reload_ext(uuid)
                 if new:
-                    print(f"!! new extensions, not installed by this script: {', '.join(new)}. Use their round script.")
+                    note(f"!! new extensions, not installed by this script: {', '.join(new)}. Use their round script.")
                 say(f"watching the GNOME Shell log for {SETTLE_SECONDS} s")
                 time.sleep(SETTLE_SECONDS)
                 problems = check_logs(info, since, info["known"])
@@ -310,17 +407,17 @@ def apply(branch, dry):
                 problems = [f"apply step failed: {e}"]
             if problems:
                 for p in problems[:15]:
-                    print(f"   {p}")
+                    note(f"   {p}")
                 rollback(info, "problems after the change")
                 return 1
             if scripts:
-                print(f"Round scripts changed, NOT run: {', '.join(scripts)}")
+                note(f"Round scripts changed, NOT run: {', '.join(scripts)}")
             if js:
-                print(f"\nFiles are live. New JavaScript ({', '.join(js)}) runs from the next login:")
-                print("  log out and in, then: bapirlo-apply --verify")
+                note(f"\nFiles are live. New JavaScript ({', '.join(js)}) runs from the next login:")
+                note("  log out and in, then: bapirlo-apply --verify")
             else:
                 PENDING.unlink(missing_ok=True)
-                print("\nLive and clean.")
+                note("\nLive and clean.")
             return 0
         finally:
             subprocess.run(["git", "worktree", "remove", "--force", str(co)], cwd=REPO, check=False)
@@ -328,7 +425,7 @@ def apply(branch, dry):
 
 def verify():
     if not PENDING.exists():
-        print("Nothing to verify.")
+        note("Nothing to verify.")
         return 0
     info = json.loads(PENDING.read_text())
     pid = shell_pid()
@@ -347,16 +444,57 @@ def verify():
     problems += [x for x in journal("--since", since).splitlines() if ERR.search(x) and normal(x) not in seen]
     if problems:
         for p in problems[:15]:
-            print(f"   {p}")
+            note(f"   {p}")
         rollback(info, "problems after logging in")
         return 1
     PENDING.unlink(missing_ok=True)
-    print(f"✓ {info['branch']} is live and this login is clean. ({ticks} s of log checked)")
+    note(f"✓ {info['branch']} is live and this login is clean. ({ticks} s of log checked)")
     return 0
 
 
+class LoggedParser(argparse.ArgumentParser):
+    def error(self, message):
+        log(f"STOPPED: bad command: {message}")
+        super().error(message)
+
+
+def signal_name(num):
+    return {signal.SIGINT: "Ctrl+C", signal.SIGHUP: "the terminal closing"}.get(num, signal.Signals(num).name)
+
+
+def on_signal(num, _frame):
+    """Ctrl+C, a closed terminal, a kill: say so. Raising here also lets an apply that's past the merge roll itself back."""
+    if num == signal.SIGHUP:    # the terminal is gone: printing to it would crash the rollback
+        null = open(os.devnull, "w")
+        sys.stdout = sys.stderr = null
+    name = signal_name(num)
+    if rolling_back:
+        log(f"{name} during the rollback: ignored, the rollback finished first")
+        return
+    hold_signals()      # a second one waits: the rollback this stop may start must not be cut short
+    die(f"stopped by {name}")
+
+
+def run_with_log():
+    """Every run leaves a start, its steps, a reason if it stopped, and an end, whatever happens in between."""
+    for num in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(num, on_signal)
+    head = subprocess.run(["git", "rev-parse", "--short", "main"], cwd=REPO, capture_output=True, text=True).stdout.strip()
+    log(f"=== start: {shlex.join(sys.argv)} | main at {head or '?'} | in a terminal: {'yes' if sys.stdin.isatty() else 'no'}")
+    try:
+        rc = main()
+    except SystemExit as e:
+        rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+    except Exception:
+        log("STOPPED: bapirlo-apply crashed:\n" + traceback.format_exc())
+        log("=== end: crashed")
+        raise
+    log(f"=== end: exit {rc}")
+    return rc
+
+
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = LoggedParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("branch", nargs="?")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--verify", action="store_true")
@@ -378,8 +516,7 @@ def main():
     if a.rollback:
         if not PENDING.exists():
             die("nothing pending to roll back. An older apply: use its Timeshift snapshot, or git revert on a branch.")
-        rollback(json.loads(PENDING.read_text()), "you asked")
-        return 0
+        return 0 if rollback(json.loads(PENDING.read_text()), "you asked") else 1
     if not a.branch:
         ap.print_help()
         return 2
@@ -387,4 +524,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_with_log())

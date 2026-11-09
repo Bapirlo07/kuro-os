@@ -13,6 +13,7 @@
 /apps/chrome-theme/images/
 
 # --- local / machine state
+/logs/
 *.log
 __pycache__/
 *.pyc

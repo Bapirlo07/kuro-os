@@ -2,6 +2,18 @@
 
 Newest first. One entry per piece of work: date, agent, branch, what changed and what the user will notice.
 
+## 2026-11-09, Claude, claude/apply-log (Codex finding 22)
+You will notice: once a rollback has started, Ctrl+C (pressed any number of times), a closed terminal or a kill can't cut it short. The log records each one as `... during the rollback: ignored, the rollback finished first`. If a rollback step does fail, the apply stays pending and the message says to run `bapirlo-apply --rollback`, which finishes the job.
+
+Under the hood: `bin/bapirlo-apply` blocks SIGINT, SIGTERM and SIGHUP for the whole rollback. The programs it starts (git, gnome-extensions) inherit that, so they can't be killed by them either. When it ends, held signals are taken off the queue and logged. The first stop signal of a run blocks the next ones before it starts the rollback. Each rollback step runs on its own, so a failure doesn't skip the rest. SIGKILL can't be blocked: a rollback killed that way stays pending, and `--rollback` finishes it. `tests/apply-sim.sh`: sections 14 (two Ctrl+C and a SIGTERM during extension restore) and 15 (a failed step, then `--rollback`).
+
+## bapirlo-apply keeps a log
+
+- Every run is now recorded in `~/bapirlo-os/logs/apply.log`: the command, the time, each step, the check output, and exactly why it stopped.
+- Ctrl+C, a closed terminal and a kill are recorded too. If one happens after the merge, the apply now rolls itself back.
+- A new apply refuses to start if the log can't be written. Rollback and verify still work, so a full disk can't block getting back.
+- What you type at the confirmation prompt is never logged, in case it's a password typed at the wrong prompt.
+
 ## 2026-11-06, Claude, claude/stability-ui
 You will notice:
 - **Control Centre:** when something fails you get a red line saying what happened, instead of nothing. It can't freeze the desktop if a page or tile misbehaves. Slightly stronger text contrast, visible keyboard focus, and the battery subtitle no longer cuts off. The Theme Studio tile now reads "Themes" so its row matches the others.
