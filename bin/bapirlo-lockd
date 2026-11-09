@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Kuro OS lock daemon: one lock for Super+L, suspend and idle, through GNOME's own lock screen (GDM).
 
-It counts the screen as locked only when GNOME Shell itself says so (org.gnome.ScreenSaver.GetActive, answered by
-the gnome-shell process): no reply to a lock request is taken as proof. A lock that fails says so: an unlocked
+It counts the screen as locked only when GNOME Shell itself says so (GetActive on org.gnome.Shell.ScreenShield, owned
+by the gnome-shell process): no reply to a lock request is taken as proof. A lock that fails says so: an unlocked
 screen you think is locked is the one thing this must never do. (The LightDM and dm-tool paths are gone: GDM is the login manager.)
 
   bapirlo-lockd             run as the user service (bapirlo-lockd.service):
@@ -22,7 +22,8 @@ from gi.repository import Gio, GLib
 SYSTEM = Gio.bus_get_sync(Gio.BusType.SYSTEM)
 SESSION = Gio.bus_get_sync(Gio.BusType.SESSION)
 IDLE = 3        # org.gnome.SessionManager.Presence status
-SS = ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver")
+# GNOME Shell's own lock screen. org.gnome.ScreenSaver is a separate gjs process that only forwards here.
+SS = ("org.gnome.Shell.ScreenShield", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver")
 LOCK_WAIT_SECONDS = 10     # the lock screen took 5.4 s on the real desktop, unloading extensions
 
 

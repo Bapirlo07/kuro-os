@@ -7,7 +7,7 @@ You will notice:
 - **No more false "Screen NOT locked" alarms.** Closing the lid on a screen that's already locked raised that critical warning twice, while the screen was locked. It now only appears when the screen really didn't lock within 10 s.
 - **Less delay when the lid closes.** The lock daemon no longer holds up sleep for about 5 s on a screen that's already locked. A slow lock screen, or a shell too busy to answer for a moment, no longer raises the alarm either.
 
-- **Only GNOME's word counts** (Codex finding 21). The LightDM and dm-tool paths are gone: their reply or exit code was taken as proof the screen locked. The screen now counts as locked only when GNOME Shell's own lock state says so, and only if the answer comes from the gnome-shell process itself.
+- **Only GNOME's word counts** (Codex finding 21). The LightDM and dm-tool paths are gone: their reply or exit code was taken as proof the screen locked. The screen now counts as locked only when GNOME Shell's own lock state says so, and only if the answer comes from the gnome-shell process itself, on `org.gnome.Shell.ScreenShield`. (`org.gnome.ScreenSaver` is a separate gjs process in GNOME 51 that only forwards there.)
 
 Under the hood: `bin/bapirlo-lockd` returns at once if GNOME is already locked. It no longer waits on `Lock()`'s reply, which the log suggests never comes on a locked screen and which can come late on a slow one; it sends the request and watches `GetActive`, which also tolerates a shell too busy to answer for a moment. `tests/lock-test.sh`'s fake GNOME can now hang, lock late, freeze and already be locked; it always answered at once before, which is why the tests missed this.
 

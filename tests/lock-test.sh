@@ -17,13 +17,14 @@ mode, calls = sys.argv[1], sys.argv[2]
 if mode != "impostor":      # the real one is the gnome-shell process; a stand-in can't pass for it
     import ctypes
     ctypes.CDLL(None).prctl(15, b"gnome-shell", 0, 0, 0)     # PR_SET_NAME
-# impostor: some other program owns the name and says the screen is locked
+# impostor: some other program owns GNOME Shell's name and says the screen is locked
+# forwarder: only org.gnome.ScreenSaver answers (GNOME's forwarding service, or a stand-in), saying locked
 # good: Lock works. stuck: Lock is accepted but nothing locks. hang: Lock is never answered and nothing locks.
 # locked: already locked, and Lock is never answered. slow: Lock is never answered, the screen locks after 6 s.
 # busy: the shell answers nothing for 3 s, then the screen is locked.
 XML = """<node><interface name="org.gnome.ScreenSaver"><method name="Lock"/>
 <method name="GetActive"><arg type="b" direction="out"/></method></interface></node>"""
-active = [mode in ("locked", "impostor")]
+active = [mode in ("locked", "impostor", "forwarder")]
 kept = []
 def later(seconds, fn):
     GLib.timeout_add(int(seconds * 1000), lambda: (fn(), False)[1])
@@ -49,7 +50,8 @@ def call(conn, sender, path, iface, method, params, inv):
 frozen = [False]
 def got(conn, name):
     conn.register_object("/org/gnome/ScreenSaver", Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0], call, None, None)
-Gio.bus_own_name(Gio.BusType.SESSION, "org.gnome.ScreenSaver", 0, got, None, None)
+Gio.bus_own_name(Gio.BusType.SESSION, "org.gnome.ScreenSaver" if mode == "forwarder" else "org.gnome.Shell.ScreenShield",
+                 0, got, None, None)
 print("up", flush=True)
 GLib.MainLoop().run()
 PY
@@ -85,4 +87,5 @@ expect "dm-tool is never asked" "$([ -e "$S/dmtool" ] && echo asked || echo no)"
 expect "nothing to lock with, dm-tool says done: failure, and you are told" "$(scenario none)" "1 told"
 expect "a stand-in says the screen is locked: not trusted, you are told" "$(scenario impostor)" "1 told"
 expect "a LightDM session path in the environment changes nothing" "$(scenario good)" "0 silent"
+expect "only the forwarding name says locked: not trusted, you are told" "$(scenario forwarder)" "1 told"
 exit $fails
