@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Kuro OS lock daemon: one lock for Super+L, suspend and idle, through GNOME's own lock screen (GDM).
 
-It counts the screen as locked only when GNOME Shell itself says so (GetActive on org.gnome.Shell.ScreenShield, owned
-by the gnome-shell process): no reply to a lock request is taken as proof. A lock that fails says so: an unlocked
+It counts the screen as locked only when GNOME Shell itself says so: GetActive, asked of the connection holding
+org.gnome.Shell.ScreenShield, after checking that connection is /usr/bin/gnome-shell, running as you, in your user
+manager's org.gnome.Shell@ unit, while you're logged in graphically. No reply to a lock request is taken as proof. A lock that fails says so: an unlocked
 screen you think is locked is the one thing this must never do. (The LightDM and dm-tool paths are gone: GDM is the login manager.)
 
   bapirlo-lockd             run as the user service (bapirlo-lockd.service):
@@ -14,6 +15,7 @@ screen you think is locked is the one thing this must never do. (The LightDM and
   bapirlo-lockd --lock-now  lock immediately (Super+L)
 """
 import os
+import re
 import subprocess
 import sys
 
@@ -25,39 +27,97 @@ IDLE = 3        # org.gnome.SessionManager.Presence status
 # GNOME Shell's own lock screen. org.gnome.ScreenSaver is a separate gjs process that only forwards here.
 SS = ("org.gnome.Shell.ScreenShield", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver")
 LOCK_WAIT_SECONDS = 10     # the lock screen took 5.4 s on the real desktop, unloading extensions
+# Who may answer for the lock screen: GNOME Shell's own binary (root-owned, so no other program can claim this path),
+# running as you, in your user manager's org.gnome.Shell@ unit, while you have a graphical login session.
+# A process name (/proc/PID/comm) proves nothing: any program can set its own.
+SHELL_EXE = "/usr/bin/gnome-shell"
+UID = os.getuid()
+SHELL_UNIT = re.compile(rf"^0::/user\.slice/user-{UID}\.slice/user@{UID}\.service/session\.slice/org\.gnome\.Shell@[^/]+\.service$", re.M)
+CHECK_LOGIN_SESSION = True
 
 
 def log(msg):
     print(f"bapirlo-lockd: {msg}", flush=True)
 
 
-def gnome_owns_screensaver():
-    """Only GNOME Shell's answer counts: a stand-in service on the bus could say anything."""
+DBUS = ("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
+_checked = {}     # unique D-Bus name -> verdict. Unique names are never reused, so one check per connection is enough
+
+
+def _pidfd_pid(fd):
+    """The pid a pidfd stands for, or -1 once that process has exited."""
+    with open(f"/proc/self/fdinfo/{fd}") as f:
+        return int(re.search(r"^Pid:\s*(-?\d+)", f.read(), re.M).group(1))
+
+
+def _why_not_shell(owner):
+    """None if the connection `owner` is the real GNOME Shell of this login, else the reason it isn't."""
+    r, fds = SESSION.call_with_unix_fd_list_sync(*DBUS, "GetConnectionCredentials", GLib.Variant("(s)", (owner,)), None,
+                                                 Gio.DBusCallFlags.NONE, 1000, None, None)
+    creds = r.unpack()[0]
+    if creds.get("UnixUserID") != UID:
+        return f"it runs as user {creds.get('UnixUserID')}"
+    # a handle on the process itself, so a pid that's reused while we look can't fool us
+    if "ProcessFD" in creds and fds is not None:
+        pidfd = fds.get(creds["ProcessFD"])
+    else:
+        pidfd = os.pidfd_open(creds["ProcessID"])
     try:
-        bus = ("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
-        owner = SESSION.call_sync(*bus, "GetNameOwner", GLib.Variant("(s)", (SS[0],)), None,
+        pid = _pidfd_pid(pidfd)
+        if pid <= 0:
+            return "it has already exited"
+        exe = os.readlink(f"/proc/{pid}/exe")
+        if exe not in (SHELL_EXE, SHELL_EXE + " (deleted)"):     # "(deleted)": still running after a GNOME update
+            return f"its program is {exe}, not {SHELL_EXE}"
+        if os.stat(f"/proc/{pid}").st_uid != UID:
+            return "the process isn't yours"
+        with open(f"/proc/{pid}/cgroup") as f:
+            if not SHELL_UNIT.search(f.read()):
+                return "it isn't running as your session's GNOME Shell service"
+        if _pidfd_pid(pidfd) != pid:
+            return "it exited while being checked"
+    finally:
+        os.close(pidfd)
+    if CHECK_LOGIN_SESSION:
+        sid, path = SYSTEM.call_sync("org.freedesktop.login1", "/org/freedesktop/login1/user/self", "org.freedesktop.DBus.Properties",
+                                     "Get", GLib.Variant("(ss)", ("org.freedesktop.login1.User", "Display")), None,
+                                     Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+        if not sid or path == "/":
+            return "you have no graphical login session"
+    return None
+
+
+def shell_connection():
+    """GNOME Shell's own D-Bus connection, checked, or None. Lock state is asked of this exact connection."""
+    try:
+        owner = SESSION.call_sync(*DBUS, "GetNameOwner", GLib.Variant("(s)", (SS[0],)), None,
                                   Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]
-        pid = SESSION.call_sync(*bus, "GetConnectionUnixProcessID", GLib.Variant("(s)", (owner,)), None,
-                                Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]
-        with open(f"/proc/{pid}/comm") as f:
-            comm = f.read().strip()
-    except (GLib.Error, OSError) as e:
-        log(f"can't tell who answers for the lock screen: {getattr(e, 'message', e)}")
-        return False
-    if comm != "gnome-shell":
-        log(f"{SS[0]} belongs to {comm} (pid {pid}), not GNOME Shell: not trusted")
-        return False
-    return True
+    except GLib.Error as e:
+        log(f"nothing answers for the lock screen: {e.message}")
+        return None
+    if owner not in _checked:
+        try:
+            why = _why_not_shell(owner)
+        except (GLib.Error, OSError, ValueError, AttributeError) as e:
+            why = f"it couldn't be checked ({getattr(e, 'message', e)})"
+        if why:
+            log(f"{SS[0]} is held by {owner}, which isn't GNOME Shell: {why}. Not trusted")
+        _checked[owner] = why is None
+    return owner if _checked[owner] else None
 
 
 def screensaver_active():
-    r = SESSION.call_sync(*SS, "GetActive", None, None, Gio.DBusCallFlags.NO_AUTO_START, 1000, None)
+    """True only if GNOME Shell itself says the screen is locked."""
+    conn = shell_connection()
+    if not conn:
+        return False
+    r = SESSION.call_sync(conn, SS[1], SS[2], "GetActive", None, None, Gio.DBusCallFlags.NO_AUTO_START, 1000, None)
     return bool(r.unpack()[0])
 
 
 def already_locked():
     try:
-        return screensaver_active() and gnome_owns_screensaver()
+        return screensaver_active()
     except GLib.Error:
         return False
 
@@ -72,7 +132,7 @@ def lock_gnome():
         while GLib.get_monotonic_time() < deadline:
             try:
                 if screensaver_active():
-                    return gnome_owns_screensaver()
+                    return True
             except GLib.Error as e:
                 if not e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.TIMED_OUT):    # a busy shell answers late
                     raise
