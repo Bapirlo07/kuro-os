@@ -61,6 +61,29 @@ with open(os.path.join(HERE, "..", "apps", "browser", "blocklist.json")) as f:
     rules = json.load(f)
 eq(isinstance(rules, list) and len(rules) > 50, True, "blocklist has rules")
 
+# top bar helpers
+eq(kb.site_key("www.bbc.co.uk"), "bbc.co.uk", "site key: two-part suffix")
+eq(kb.site_key("a.b.google.com"), "google.com", "site key: plain")
+tm = kb.TrackerMatch(rules)
+eq(tm.blocked("https://www.googletagmanager.com/gtag/js?id=G-1", "news.example.com"), True,
+   "tracker counted on another site")
+eq(tm.blocked("https://www.googletagmanager.com/gtag/js", "www.googletagmanager.com"), False,
+   "third-party-only rule ignores the site itself")
+eq(tm.blocked("https://cdn.jsdelivr.net/npm/x.js", "example.com"), False, "ordinary CDN not counted")
+eq(len(tm.rules) > 50, True, "matcher reads the blocklist")
+rd = kb.TrackerMatch([{"trigger": {"url-filter": "ads", "if-domain": ["*shop.com"]}, "action": {"type": "block"}}])
+eq((rd.blocked("https://x.net/ads.js", "www.shop.com"), rd.blocked("https://x.net/ads.js", "news.com")),
+   (True, False), "if-domain respected")
+red = bytes([230, 30, 40, 255] * 64)
+eq(kb.icon_colour(red, 8, 8, 32) is not None and kb.icon_colour(red, 8, 8, 32)[0] > 0.8, True, "icon colour: red")
+grey = bytes([128, 128, 128, 255] * 64)
+eq(kb.icon_colour(grey, 8, 8, 32), None, "icon colour: grey gives none")
+clear = bytes([230, 30, 40, 0] * 64)
+eq(kb.icon_colour(clear, 8, 8, 32), None, "icon colour: see-through gives none")
+eq((kb.vivid(1, 1, 1), kb.vivid(0.02, 0.02, 0.03), kb.vivid(0.1, 0.4, 0.9)), (False, False, True), "vivid")
+for k in ("bar_wallpaper", "bar_tint", "bar_autohide"):
+    eq(kb.DEFAULTS[k], True, f"default {k}")
+
 from gi.repository import GLib, WebKit  # noqa: E402
 
 loop = GLib.MainLoop()

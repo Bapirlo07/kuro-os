@@ -12,7 +12,7 @@ import time
 
 from gi.repository import GLib, Gtk
 
-PAGE = """<!doctype html><title>Kuro Test</title><h1>Kuro test page</h1>
+PAGE = """<!doctype html><title>Kuro Test</title><meta name=theme-color content="#2266ff"><h1>Kuro test page</h1>
 <script>window.__tracker='pending';window.__cdn='pending';</script>
 <script src="https://www.googletagmanager.com/gtag/js?id=G-TEST" onload="__tracker='loaded'"
         onerror="__tracker='blocked'"></script>
@@ -23,9 +23,15 @@ VIDEO = """<!doctype html><title>Kuro Video</title><body style="padding:40px">
  width=400></video></div></body>"""
 
 
+LONG = """<!doctype html><title>Kuro Long</title><body style="height:6000px;margin:0;
+background:linear-gradient(#fff,#e11d2e)"><h1>Scroll me</h1></body>"""
+
+
 def serve(folder):
     with open(os.path.join(folder, "page.html"), "w") as f:
         f.write(PAGE)
+    with open(os.path.join(folder, "long.html"), "w") as f:
+        f.write(LONG)
     with open(os.path.join(folder, "video.html"), "w") as f:
         f.write(VIDEO)
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=folder)
@@ -86,7 +92,27 @@ def run(App, out):
         check("tracker script blocked", tracker == "blocked" and (net or True),
               f"tracker={tracker} cdn={cdn}{'' if net else ' (no internet: blocking not proven)'}")
         res["internet"] = net
+        yield 800
+        check("shield counts the stopped tracker", len(tab.trackers) >= 1 and win.shield_count.get_visible()
+              and win.shield_count.get_text() == str(len(tab.trackers)), (sorted(tab.trackers),
+                                                                          win.shield_count.get_text()))
+        to = win.look._to
+        check("bar takes the site's theme colour", abs(to.blue - 1) < 0.02 and abs(to.red - 0x22 / 255) < 0.02
+              and to.alpha == 1, (to.red, to.green, to.blue, to.alpha))
+        check("wallpaper behind the bar", win.look.texture is not None, win.look.uri)
+        check("padlock open on plain http", win.lock_icon.get_visible()
+              and win.lock_icon.get_icon_name() == "channel-insecure-symbolic"
+              and win.lock_icon.has_css_class("insecure"), win.lock_icon.get_icon_name())
+        check("ember line gone once loaded", not win.ember.get_visible())
         shot(win, os.path.join(out, "2-page.png"))
+        win.ember.update(tab, 0.45, True)
+        yield 350
+        check("ember line runs while loading", win.ember.get_visible() and win.ember.tick_id
+              and 0.1 < win.ember.shown <= 0.45, round(win.ember.shown, 2))
+        shot(win, os.path.join(out, "2b-ember.png"))
+        win.ember.update(tab, 1.0, False)
+        yield 1200
+        check("ember line finishes and fades", not win.ember.get_visible() and not win.ember.tick_id)
 
         win.shield_btn.set_active(False)          # blocking off for 127.0.0.1
         yield 4000
@@ -105,6 +131,9 @@ def run(App, out):
         check("focus block parks the tab", (tab.view.get_uri() or "").startswith("kuro://blocked")
               and tab.parked, tab.view.get_uri())
         check("focus chip shows", win.focus_chip.get_visible())
+        check("top bar counts the focus minutes", win.focus_count.get_visible()
+              and win.focus_count.get_text() in ("🔒 24 min", "🔒 25 min"), win.focus_count.get_text())
+        check("focus line breathes under the bar", win.bar.focus_line.get_visible())
         shot(win, os.path.join(out, "3-blocked.png"))
         t2 = win.new_tab(f"http://localhost:{port}/page.html")
         yield 3000
@@ -116,6 +145,50 @@ def run(App, out):
         app.link.force(False, 0)
         yield 3000
         check("block end gives tabs back", tab.view.get_uri() == base + "/page.html", tab.view.get_uri())
+        check("focus chip and line go after the block", not win.focus_count.get_visible()
+              and not win.bar.focus_line.get_visible() and not win.focus_tick)
+
+        msgs = []
+        orig = win.on_page_message
+        win.on_page_message = lambda m: (msgs.append(f"{m.get('k')}:{m.get('dir')}"), orig(m))
+        win.select(t2 if win.cur is not t2 else tab)
+        yield 50
+        check("ink slash plays on tab switch", win.slash.anim.get_state().value_nick == "playing"
+              or win.slash.p < 1, win.slash.anim.get_state())
+        yield 700
+        check("title settles after the slash", win.slash.p == 1 and win.title_lbl.get_parent().get_opacity() == 1)
+
+        win.select(t2)
+        yield 400
+        t2.load(base + "/long.html")
+        yield 2500
+        js(t2.view, "window.scrollTo(0, 1500); 'ok'", [])
+        yield 1200
+        check("bar slides away scrolling down", not win.content.get_reveal_top_bars(),
+              msgs)
+        shot(win, os.path.join(out, "3b-bar-hidden.png"))
+        js(t2.view, "window.scrollTo(0, 200); 'ok'", [])
+        yield 1200
+        check("bar comes back scrolling up", win.content.get_reveal_top_bars())
+        app.conf["bar_autohide"] = False
+        js(t2.view, "window.scrollTo(0, 2500); 'ok'", [])
+        yield 1000
+        check("bar stays when hiding is off", win.content.get_reveal_top_bars())
+        app.conf["bar_autohide"] = True
+
+        app.link.study = {"ok": True, "week": 7, "cardsDue": 12, "classes": [
+            {"code": "CS2601", "type": "lab", "color": "#7c9cff", "time": "09:00–23:59", "location": "Lab 4",
+             "start": time.time() - 600, "end": time.time() + 3600}],
+            "deadlines": [{"code": "CS2701", "title": "Report", "days": 3}]}
+        names = [a.get_display_name() for a in win.hub_apps()]
+        check("hub lists Kuro apps, Lectern first", names[:2] == ["Lectern", "Kuro Test App"], names)
+        win.hub_btn.popup()
+        yield 900
+        kids = win.hub_pop.get_child()
+        check("hub opens with the Lectern day", kids is not None and win.hub_pop.get_visible())
+        shot(win.hub_pop, os.path.join(out, "7-hub.png"))
+        win.hub_btn.popdown()
+        yield 300
 
         win.select(tab)
         win.split_btn.set_active(True)
@@ -235,6 +308,6 @@ def run(App, out):
         gen = steps()
         GLib.timeout_add(500, tick)
     app.connect("startup", started)
-    GLib.timeout_add_seconds(150, lambda: (check("selftest finished in time", False), app.quit()))
+    GLib.timeout_add_seconds(210, lambda: (check("selftest finished in time", False), app.quit()))
     app.run(["kuro-browser"])
     return 0 if res and all(v["ok"] for v in res.values() if isinstance(v, dict)) else 1
