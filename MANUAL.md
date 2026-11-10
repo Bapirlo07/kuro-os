@@ -659,3 +659,17 @@ Plug the screen in. The top bar and dock (and overview, notifications, Dynamic I
 - From a terminal: `kuro-displays status`, `extend`, `mirror`, `laptop`, `external`, `bars laptop|external|here`, `side left|right|above|below`, `rotate 0|90|180|270`, `scale 100|125|150|200`, `dim 0-85`.
 - **No picture?** Check the screen has power (many portables need a second cable) and that the USB-C cable carries video; many charging cables don't.
 - Choices live in `~/.local/state/bapirlo/displays.json`. Turn it off with `gnome-extensions disable bapirlo-displays@bapirlo-os` (GNOME's own switcher comes back). Undo the round: `bash ~/bapirlo-os/3600-displays.sh restore`.
+
+## Kuro Browser
+
+Kuro OS's own web browser (app grid: **Kuro Browser**, or `~/bapirlo-os/apps/browser/kuro-browser URL`). Install with `bash ~/bapirlo-os/3700-browser.sh`, remove with `… restore`.
+
+- **Sidebar:** address bar at the top (type an address or words to search; history suggestions appear underneath), pinned tabs, then tabs. Right-click a tab for pin, split, duplicate, picture-in-picture, move to another Space, close. Middle-click closes.
+- **Spaces** (bottom of the sidebar, Alt+1…3): 🏠 Personal, 📚 Study, 🕶 Private. Each has its own cookies and logins. Private keeps nothing, and the menu → "Clear the Private space" wipes it.
+- **Privacy:** trackers and ads are blocked. The shield button in the top bar turns blocking off for one site and remembers that. Third-party cookies are off, plain http sites are tried over https first, and window titles show the page title, so Kuro Privacy Screen frosts banking and password tabs by itself.
+- **Split view:** Ctrl+Shift+S, or right-click a tab → Open in split. Click a side to control it.
+- **Picture-in-picture:** Ctrl+Shift+P or the ▣ button. The video moves into a small window that stays on top. Close it (or "Bring it back") and the video goes back to its tab.
+- **Focus blocks:** while a Kuro Bar focus block runs, only your focus sites open (menu → Focus sites…). Other tabs show "Not now." and come back when the block ends. Turn it off in the same dialog. Note: Kuro Focus Lock blocks whole apps; to keep the browser usable during a block, add Kuro Browser to the allowed apps in Kuro Focus.
+- **Keys:** Ctrl+T new tab · Ctrl+W close · Ctrl+Shift+T reopen · Ctrl+L address · Ctrl+R reload · Alt+←/→ · Ctrl+Tab · Ctrl+1…9 · Ctrl+F find · Ctrl+± / Ctrl+0 zoom · Ctrl+Shift+B sidebar · Ctrl+Shift+D pin · Ctrl+Shift+I inspector.
+- **Limits:** no Chrome extensions, and sites that need DRM (Netflix, Spotify web) won't play. Keep Chrome for those.
+- **Files:** settings `~/.config/kuro-browser/config.json`, site data + history `~/.local/share/kuro-browser/`, open tabs `~/.local/state/kuro-browser/session.json`.
