@@ -4,7 +4,8 @@
   kuro-browser [URL or search ...]     open (or add tabs to the open window)
 
   Look      Arc-style: tabs down the side, Spaces at the bottom (Personal · Study · Private), follows light/dark.
-  Spaces    each Space is its own container: its own cookies and logins. Private keeps nothing at all.
+  Spaces    each Space is its own container: its own cookies, logins and site permissions. Private keeps no
+            history, cookies or logins (files you download stay in Downloads).
   Privacy   built-in tracker + ad blocking (blocklist.json, plus any *.json content-blocker lists you drop into
             ~/.config/kuro-browser/blocklists/), shield button to switch it off for one site, third-party cookies
             off, tracking prevention on, HTTPS first (falls back to http only if the https page fails).
@@ -140,14 +141,24 @@ def shield_rules(base, off_sites):
 
 
 def unique_path(folder, name):
+    """A new file in FOLDER for a download called NAME, created empty right here so nothing else can take the
+    name: never an existing file, and never through a symlink (a dangling one would lead outside FOLDER)."""
     name = os.path.basename(name or "").strip() or "download"
     name = re.sub(r"[\x00-\x1f/\\]", "_", name)[:200]
+    if name in (".", ".."):
+        name = "download"
     stem, ext = os.path.splitext(name)
-    path, n = os.path.join(folder, name), 1
-    while os.path.exists(path) or os.path.exists(path + ".part"):
-        path = os.path.join(folder, f"{stem} ({n}){ext}")
-        n += 1
-    return path
+    for n in range(10000):
+        path = os.path.join(folder, name if n == 0 else f"{stem} ({n}){ext}")
+        if os.path.lexists(path + ".part"):
+            continue
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return path
+    raise OSError(f"no free name for {name} in {folder}")
 
 
 def load_config():
@@ -395,7 +406,7 @@ class Space:
         self.session.set_itp_enabled(True)
         self.session.get_cookie_manager().set_accept_policy(WebKit.CookieAcceptPolicy.NO_THIRD_PARTY)
         self.session.get_website_data_manager().set_favicons_enabled(True)
-        self.session.connect("download-started", app.on_download)
+        self.session.connect("download-started", lambda _s, dl: app.on_download(dl, self))
         self.tabs = []
         self.current = None
 
@@ -716,7 +727,7 @@ class BrowserWindow(Adw.ApplicationWindow):
         first = None
         for i, sp in enumerate(app.spaces):
             b = Gtk.ToggleButton(label=sp.icon, css_classes=["flat", "space"],
-                                 tooltip_text=f"{sp.name} (Alt+{i + 1})" + (" — keeps nothing" if sp.private else ""))
+                                 tooltip_text=f"{sp.name} (Alt+{i + 1})" + (" — no history, cookies or logins" if sp.private else ""))
             if first:
                 b.set_group(first)
             first = first or b
@@ -1364,7 +1375,8 @@ class BrowserWindow(Adw.ApplicationWindow):
             return True
         else:
             what = "storage across sites"
-        key = (host, what)
+        space = next((sp.id for sp in self.app.spaces if view.get_network_session() is sp.session), "?")
+        key = (space, host, what)       # per Space: a yes in Personal is never a yes in Private
         if key in self.app.decided:
             req.allow() if self.app.decided[key] else req.deny()
             return True
@@ -1509,11 +1521,20 @@ class KuroBrowser(Adw.Application):
         os.makedirs(d, exist_ok=True)
         return d
 
-    def on_download(self, _session, dl):
+    def on_download(self, dl, space):
         def dest(d, name):
-            d.set_destination(unique_path(self.downloads_dir(), name))
+            try:
+                path = unique_path(self.downloads_dir(), name)
+            except OSError as e:
+                d.cancel()
+                if self.win:
+                    self.win.toast(f"Download not saved: {e}")
+                return True
+            d.set_allow_overwrite(True)      # the empty file unique_path just made for it
+            d.set_destination(path)
             if self.win:
-                self.win.toast(f"Downloading {os.path.basename(d.get_destination() or name)}…")
+                note = " (stays in Downloads after Private is cleared)" if space.private else ""
+                self.win.toast(f"Downloading {os.path.basename(path)}…{note}")
             return True
 
         def finished(d):
