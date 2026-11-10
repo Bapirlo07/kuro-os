@@ -21,9 +21,18 @@
             you scroll down. The K button opens Kuro: your Lectern day and every Kuro app. Menu → Top bar to switch
             the wallpaper, colours or hiding off. All motion follows GNOME's "Animations" switch.
 
+  Round 2  Ctrl+K command palette · tabs sleep after 20 min (memory meter, bottom left) · Shift+click a link to
+            peek · hover a tab for a preview · folders (right-click a tab → Folder; drag tabs onto them) · select
+            text → right-click → Lectern flashcard · F9 reader + read aloud (Piper) · downloads filed into
+            Lessons/<module> · send a tab to your iPhone · each Space its own colour · moon = dark site · ✂ Zap ·
+            Boost a site · page transitions · EasyList + EasyPrivacy · playing media in the Dynamic Island (and
+            auto picture-in-picture) · up to 4 pages at once (drag a tab onto the page) · 🔑 sign-ins in GNOME
+            Keyring (never in Private)
   Keys: Ctrl+T new tab · Ctrl+W close · Ctrl+Shift+T reopen · Ctrl+L address · Ctrl+R reload · Alt+←/→ back/fwd
         Ctrl+Tab / Ctrl+Shift+Tab next/prev tab · Ctrl+1…9 tab N · Alt+1…9 Space N · Ctrl+F find · Ctrl+±/0 zoom
-        Ctrl+Shift+B sidebar · Ctrl+Shift+S split · Ctrl+Shift+P picture-in-picture · Ctrl+Shift+I inspector
+        Ctrl+Shift+B sidebar · Ctrl+Shift+S split · Ctrl+Shift+3/4 three/four pages · Ctrl+Shift+P picture-in-picture
+        Ctrl+K palette · Ctrl+M mute · F9 reader · Ctrl+Shift+C flashcard · Ctrl+Shift+N dark site · Ctrl+Shift+X zap
+        Ctrl+Shift+I inspector
 
 Files: ~/.config/kuro-browser/config.json (settings), ~/.local/share/kuro-browser/ (per-Space site data, history),
 ~/.local/state/kuro-browser/session.json (open tabs). KURO_BROWSER_HOME=DIR keeps all of them under DIR instead.
@@ -35,6 +44,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 from urllib.parse import parse_qs, quote, quote_plus, urlsplit
 
@@ -47,7 +57,15 @@ gi.require_version("JavaScriptCore", "6.0")
 gi.require_version("Gsk", "4.0")
 gi.require_version("Graphene", "1.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Graphene, Gsk, Gtk, Pango, WebKit  # noqa: E402
+gi.require_version("Gst", "1.0")
+gi.require_version("Soup", "3.0")
+gi.require_version("Secret", "1")
+from gi.repository import (Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Graphene, Gsk, Gst, Gtk, Pango,  # noqa: E402
+                           Secret, Soup, WebKit)
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import kuro_adblock  # noqa: E402
+
+LIST_URLS = ["https://easylist.to/easylist/easylist.txt", "https://easylist.to/easylist/easyprivacy.txt"]
 
 APP_ID = "os.bapirlo.Browser"
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -76,6 +94,17 @@ DEFAULTS = {
     "bar_wallpaper": True,       # top bar: your wallpaper, blurred, behind it
     "bar_tint": True,            # top bar: tinted with each site's colour
     "bar_autohide": True,        # top bar: slides away while you scroll down a page
+    "sleep_minutes": 20,         # background tabs fall asleep after this long unseen (0 = never)
+    "sort_downloads": True,      # file finished downloads with bapirlo-tidy (Lessons/<module>, …) straight away
+    "last_module": "",           # last Lectern module a flashcard went to
+    "reader": {},                # reader mode: size, font, theme
+    "transitions": True,         # pages fade / slide, new tabs zoom out of the + button
+    "dark_sites": [],            # sites shown dark (moon button)
+    "zaps": {},                  # site -> [CSS selectors hidden with Zap]
+    "boosts": {},                # site -> your own CSS for it
+    "strong_blocking": True,     # EasyList + EasyPrivacy on top of the built-in list, refreshed weekly
+    "auto_pip": True,            # a playing video pops out when you switch away from its tab
+    "never_save": [],            # sites you said "never" to saving a password for
 }
 
 # --------------------------------------------------------------------------------------------- pure helpers
@@ -194,6 +223,78 @@ def write_json(path, data):
     os.replace(tmp, path)
 
 
+def fuzzy_score(q, text):
+    """How well TEXT matches what was typed (0 = not at all). Letters must come in order; whole words,
+    word starts and runs of letters score higher."""
+    raw = text or ""
+    q, t = (q or "").lower().strip(), raw.lower()
+    if not q:
+        return 1.0
+    initials = "".join(c.lower() for i, c in enumerate(raw) if c.isalnum() and (
+        i == 0 or not raw[i - 1].isalnum() or (c.isupper() and raw[i - 1].islower())))
+    if len(q) > 1 and " " not in q and initials.startswith(q):
+        return 3.6 - len(t) / 1000
+    if q in t:
+        return 3.0 + (1.0 if t.startswith(q) else 0.5 if (" " + q) in (" " + t) else 0) - len(t) / 1000
+    score, ti, run = 0.0, 0, 0
+    for ch in q:
+        if ch == " ":
+            continue
+        j = t.find(ch, ti)
+        if j < 0:
+            return 0.0
+        run = run + 1 if j == ti else 0
+        score += 1 + run * 0.5 + (1 if j == 0 or not t[j - 1].isalnum() else 0)
+        ti = j + 1
+    return score / (len(q) * 3) - len(t) / 2000
+
+
+def human_bytes(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") or n >= 100 else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def process_tree_rss(root, proc="/proc"):
+    """Memory of process ROOT and everything it started (WebKit's web and network processes). Uses each
+    process's proportional share (Pss), so memory they share is counted once, not once per process."""
+    kids, rss = {}, {}
+    page = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+    try:
+        names = os.listdir(proc)
+    except OSError:
+        return 0
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"{proc}/{name}/stat") as f:
+                st = f.read()
+            with open(f"{proc}/{name}/statm") as f:
+                pages = int(f.read().split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        ppid = int(st[st.rindex(")") + 2:].split()[1])
+        kids.setdefault(ppid, []).append(int(name))
+        rss[int(name)] = pages * page
+    total, todo, seen = 0, [root], set()
+    while todo:
+        pid = todo.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            with open(f"{proc}/{pid}/smaps_rollup") as f:
+                pss = next(int(line.split()[1]) * 1024 for line in f if line.startswith("Pss:"))
+        except (OSError, ValueError, IndexError, StopIteration):
+            pss = rss.get(pid, 0)
+        total += pss
+        todo += kids.get(pid, [])
+    return total
+
+
 def vivid(r, g, b):
     """Is this colour worth tinting the top bar with (not near white, black or grey)?"""
     hi, lo = max(r, g, b), min(r, g, b)
@@ -237,7 +338,8 @@ class TrackerMatch:
     """Which of a page's resource addresses the blocklist stops: the same rules WebKit's content blocker runs.
     The page only shows what it asked for in its HTML, so the shield's count is "at least this many"."""
 
-    def __init__(self, rules):
+    def __init__(self, rules, domains=()):
+        self.domains = set(domains)
         self.rules = []
         for rule in rules:
             t, a = rule.get("trigger", {}), rule.get("action", {})
@@ -264,6 +366,8 @@ class TrackerMatch:
         if not host:
             return False
         third = site_key(host) != site_key(page_host)
+        if third and self.domains and kuro_adblock.blocked_domain(host, self.domains):
+            return True
         for rx, only3, only1, ifd, unless in self.rules:
             if (only3 and not third) or (only1 and third):
                 continue
@@ -291,11 +395,66 @@ PAGE_WATCH = r"""(() => {
       if (urls.length >= 400) break;
     }
     if (urls.length) post({k: 'res', page: location.href, urls});
+    checkPw();
   };
-  scan();
   new MutationObserver(() => { if (!timer) timer = setTimeout(scan, 500); })
     .observe(document.documentElement, {childList: true, subtree: true, attributes: true,
                                         attributeFilter: ['src', 'href']});
+  const pws = () => [...document.querySelectorAll('input[type=password]')].filter(e => e.getClientRects().length);
+  const userFor = pw => {
+    const scope = pw.form || document;
+    let u = null;
+    for (const e of scope.querySelectorAll('input[type=email], input[autocomplete=username], input[type=text], ' +
+                                           'input[type=tel], input:not([type])'))
+      if (e.getClientRects().length && (e.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING)) u = e;
+    return u;
+  };
+  let pwSent = false;
+  const checkPw = () => { if (!pwSent && pws().length) { pwSent = true; post({k: 'pwform', page: location.href}); } };
+  const grab = () => {
+    const pw = pws().find(e => e.value);
+    if (!pw) return;
+    const u = userFor(pw);
+    post({k: 'login', page: location.href, origin: location.origin, user: u ? u.value : '', pass: pw.value});
+  };
+  document.addEventListener('submit', grab, true);
+  document.addEventListener('click', ev => {
+    const b = ev.target.closest && ev.target.closest('button, input[type=submit], [role=button]');
+    if (b && pws().some(e => e.value)) grab();
+  }, true);
+  document.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter' && ev.target && ev.target.type === 'password' && ev.target.value) grab();
+  }, true);
+  window.__kuroFill = (user, pass) => {
+    const pw = pws()[0];
+    if (!pw) return 0;
+    const set = (el, v) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v);
+      el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true}));
+    };
+    const u = userFor(pw);
+    if (u && user) set(u, user);
+    set(pw, pass);
+    return 1;
+  };
+  const media = () => {
+    const els = [...document.querySelectorAll('video, audio')];
+    const m = els.find(e => !e.paused && !e.ended) || els.find(e => e.currentTime > 0);
+    if (!m) return null;
+    const md = navigator.mediaSession && navigator.mediaSession.metadata;
+    const art = md && md.artwork && md.artwork.length ? md.artwork[md.artwork.length - 1].src : '';
+    return {playing: !m.paused && !m.ended, title: (md && md.title) || document.title,
+            artist: (md && md.artist) || location.hostname.replace(/^www\./, ''), art,
+            video: m.tagName === 'VIDEO' && m.videoWidth > 0, next: !!document.querySelector('.ytp-next-button')};
+  };
+  let lastMedia = 'null';
+  const sendMedia = () => {
+    const m = media(), key = JSON.stringify(m);
+    if (key !== lastMedia) { lastMedia = key; post({k: 'media', page: location.href, m}); }
+  };
+  for (const ev of ['play', 'pause', 'ended', 'emptied', 'loadedmetadata'])
+    document.addEventListener(ev, () => setTimeout(sendMedia, 60), true);
+  setInterval(() => { if (lastMedia !== 'null') sendMedia(); }, 4000);
   let lastY = scrollY, sent = '';
   addEventListener('scroll', () => {
     const y = scrollY, dir = y > lastY + 6 ? 1 : y < lastY - 6 ? -1 : 0;
@@ -304,6 +463,7 @@ PAGE_WATCH = r"""(() => {
     const key = dir + ':' + (y < 80);
     if (key !== sent) { sent = key; post({k: 'scroll', page: location.href, dir, y: Math.round(y)}); }
   }, {passive: true});
+  scan();
 })();"""
 
 
@@ -463,9 +623,13 @@ code { font: 13px "JetBrains Mono", monospace; }
 """
 
 
-def page(title, body):
+def page(title, body, accent="#E11D2E"):
+    acc = accent if re.match(r"^#[0-9a-fA-F]{6}$", str(accent)) else "#E11D2E"
+    tint = f":root {{ --acc:{acc}; --line: color-mix(in srgb, {acc} 22%, transparent); }}" \
+           f" body {{ background: radial-gradient(1200px 600px at 50% -10%, color-mix(in srgb, {acc} 15%, " \
+           f"transparent), transparent 70%), var(--bg); }}"
     return (f"<!doctype html><html><head><meta charset=utf-8><title>{html.escape(title)}</title>"
-            f"<meta name=viewport content='width=device-width'><style>{PAGE_CSS}</style></head>"
+            f"<meta name=viewport content='width=device-width'><style>{PAGE_CSS}{tint}</style></head>"
             f"<body>{body}</body></html>")
 
 
@@ -512,7 +676,7 @@ def newtab_page(app, space):
                          f"<span class=mut>{when}</span></div>")
         if cards:
             parts.append(f"<div class=cards>{''.join(cards)}</div>")
-    return page("New tab", "".join(parts))
+    return page("New tab", "".join(parts), space.accent)
 
 
 def blocked_page(app, url):
@@ -528,6 +692,7 @@ def blocked_page(app, url):
 # --------------------------------------------------------------------------------------------- spaces & tabs
 class Space:
     def __init__(self, app, d):
+        self.d = d
         self.id, self.name, self.icon = d["id"], d.get("name", d["id"]), d.get("icon", "•")
         self.private = bool(d.get("private"))
         if self.private:
@@ -540,8 +705,21 @@ class Space:
         self.session.get_cookie_manager().set_accept_policy(WebKit.CookieAcceptPolicy.NO_THIRD_PARTY)
         self.session.get_website_data_manager().set_favicons_enabled(True)
         self.session.connect("download-started", lambda _s, dl: app.on_download(dl, self))
+        # one content manager per Space: a page's messages (sign-ins, media…) can only ever reach its own Space
+        self.ucm = WebKit.UserContentManager()
+        self.ucm.register_script_message_handler("kuroBar", "kuro")
+        self.ucm.connect("script-message-received::kuroBar", lambda m, v: app._bar_message(m, v, self))
+        self.ucm.add_script(WebKit.UserScript.new_for_world(
+            PAGE_WATCH, WebKit.UserContentInjectedFrames.TOP_FRAME, WebKit.UserScriptInjectionTime.END, "kuro",
+            None, None))
         self.tabs = []
+        self.folders = []        # [{"id", "name", "color", "open"}]
         self.current = None
+
+    @property
+    def accent(self):
+        a = self.d.get("accent")
+        return a if re.match(r"^#[0-9a-fA-F]{6}$", str(a or "")) else SPACE_ACCENTS.get(self.id, "#E11D2E")
 
 
 class Tab:
@@ -556,13 +734,25 @@ class Tab:
         self.trackers = set()    # what the blocklist stopped on this page (shield counter)
         self.seen = set()
         self.icon_key = self.icon_rgb = None
+        self.asleep = False      # web process let go to free memory; back/forward kept in sleep_state
+        self.sleep_state = self.sleep_uri = None
+        self.crashed = False     # its web process died: reload when it's next shown
+        self.related = view is not None   # opened by a page (shares that page's process): never put to sleep
+        self.last_seen = time.monotonic()
+        self.thumb = None        # small picture of the page for the hover preview
+        self.big_thumb = None    # full-size one (page transitions)
+        self.folder = None       # folder id in its Space
+        self.pwform = False      # the page has a sign-in form
         app = win.app
-        self.view = view or WebKit.WebView(network_session=space.session, user_content_manager=app.ucm)
+        self.view = view or WebKit.WebView(network_session=space.session, user_content_manager=space.ucm)
         self.view.set_settings(app.wk_settings)
         self.view.set_hexpand(True)
         self.view.set_vexpand(True)
         self.holder = Gtk.Box(hexpand=True, vexpand=True, visible=False)
-        self.holder.append(self.view)
+        self.stage = Gtk.Overlay(child=self.view, hexpand=True, vexpand=True)
+        self.fx = TransitionLayer(self.stage)
+        self.stage.add_overlay(self.fx)
+        self.holder.append(self.stage)
         win.deck.append(self.holder)
         v = self.view
         v.connect("notify::title", self._changed)
@@ -580,6 +770,8 @@ class Tab:
         v.connect("load-failed", self._failed)
         v.connect("load-failed-with-tls-errors", lambda _v, uri, _c, _e: self._failed(_v, None, uri, None))
         v.connect("permission-request", win.on_permission)
+        v.connect("web-process-terminated", self._terminated)
+        v.connect("context-menu", lambda view, menu, hit: win.on_context_menu(self, view, menu, hit))
         focus = Gtk.EventControllerFocus()
         focus.connect("enter", lambda *_: win.on_view_focus(self))
         v.add_controller(focus)
@@ -587,7 +779,65 @@ class Tab:
 
     # -- state
     def uri(self):
+        if self.asleep:
+            return self.sleep_uri or ""
         return self.parked or self.view.get_uri() or self.pending or ""
+
+    def can_sleep(self):
+        v = self.view
+        return (not self.asleep and not self.related and self.pending is None and not self.pip
+                and not v.is_playing_audio() and (v.get_uri() or "").startswith(("http://", "https://"))
+                and self is not self.win.cur and self not in self.win.panes)
+
+    def sleep(self):
+        """Let the page's web process go (frees its memory); waking brings the page and its history back."""
+        if not self.can_sleep():
+            return False
+        self.sleep_state = self.view.get_session_state()
+        self.sleep_uri = self.parked or self.view.get_uri()
+        self.asleep = True
+        self.view.terminate_web_process()
+        self.row.update()
+        return True
+
+    def wake(self):
+        if not self.asleep:
+            return
+        self.asleep = False
+        state, self.sleep_state = self.sleep_state, None
+        if state is not None:
+            self.view.restore_session_state(state)
+            item = self.view.get_back_forward_list().get_current_item()
+            if item is not None:
+                self.view.go_to_back_forward_list_item(item)
+                self.row.update()
+                return
+        self.load(self.sleep_uri or NEWTAB)
+        self.row.update()
+
+    def _terminated(self, view, reason):
+        if self.asleep:
+            return
+        if self is self.win.cur or self in self.win.panes:
+            if reason != WebKit.WebProcessTerminationReason.TERMINATED_BY_API:
+                self.win.toast("That page crashed. Reloading it")
+            GLib.idle_add(lambda: view.reload() and False)
+        else:
+            self.crashed = True
+
+    def capture_thumb(self):
+        """Keep a small picture of the page (hover preview, page transitions)."""
+        if self.asleep or self.pending is not None or not self.holder.get_mapped():
+            return
+
+        def done(view, res):
+            try:
+                tex = view.get_snapshot_finish(res)
+            except GLib.Error:
+                return
+            self.thumb = shrink_texture(self.win, tex, 360)
+            self.big_thumb = tex
+        self.view.get_snapshot(WebKit.SnapshotRegion.VISIBLE, WebKit.SnapshotOptions.NONE, None, done)
 
     def colour(self):
         """The site's own colour for the top bar: its theme-color, else the main colour of its icon."""
@@ -615,7 +865,13 @@ class Tab:
         return self.view.get_title() or self.saved_title or (host_of(self.uri()) or "New tab")
 
     def ensure_loaded(self):
-        if self.pending is not None:
+        self.last_seen = time.monotonic()
+        if self.asleep:
+            self.wake()
+        elif self.crashed:
+            self.crashed = False
+            self.view.reload()
+        elif self.pending is not None:
             url, self.pending = self.pending, None
             self.load(url)
 
@@ -633,6 +889,16 @@ class Tab:
 
     # -- navigation policy
     def _policy(self, view, decision, dtype):
+        if dtype in (WebKit.PolicyDecisionType.NAVIGATION_ACTION, WebKit.PolicyDecisionType.NEW_WINDOW_ACTION):
+            act = decision.get_navigation_action()
+            url = act.get_request().get_uri() or ""
+            if (act.get_modifiers() & Gdk.ModifierType.SHIFT_MASK and act.is_user_gesture()
+                    and act.get_navigation_type() == WebKit.NavigationType.LINK_CLICKED
+                    and url.startswith(("http://", "https://"))):
+                decision.ignore()                 # Shift+click: peek at the link instead
+                self.win.peek(url, self.space)
+                return True
+            return False
         if dtype != WebKit.PolicyDecisionType.RESPONSE or not decision.is_main_frame_main_resource():
             return False
         app = self.win.app
@@ -662,21 +928,63 @@ class Tab:
     def _load_changed(self, view, event):
         if event == WebKit.LoadEvent.STARTED and self is self.win.cur:
             self.win.reveal_bar(True)
+        if event == WebKit.LoadEvent.STARTED:
+            self._transition_start()
         if event == WebKit.LoadEvent.COMMITTED:
+            self._transition_go()
             uri = view.get_uri() or ""
             if not uri.startswith("kuro://blocked"):
                 self.parked = None
             self.upgraded = {k: v for k, v in self.upgraded.items() if k == uri}
             self.trackers, self.seen = set(), set()
+            self.pwform = False
+            self.win.media.forget(self)          # what played on the old page is gone with it
             if self is self.win.cur:
                 self.win.set_shield_count(0)
+                self.win.sync_key()
         elif event == WebKit.LoadEvent.FINISHED and not self.space.private and self.win.app.history:
             self.win.app.history.add(view.get_uri() or "", view.get_title() or "")
         self.win.on_tab_changed(self)
 
+    def _transition_start(self):
+        """Keep a picture of the page that's going, so the new one can fade (or slide) in over it."""
+        self.nav_dir, self.win.nav_dir = getattr(self.win, "nav_dir", 0), 0
+        self.old_pic, pre = None, getattr(self, "pre_pic", None)
+        self.pre_pic = None
+        if pre is not None:                 # back / forward: the picture was taken before going
+            self.old_pic, self.committed, self.old_token = pre, False, object()
+            return
+        if not (self.win.app.conf["transitions"] and motion_on() and self.holder.get_mapped()) or self.asleep:
+            return
+        if not (self.view.get_uri() or "").startswith(("http", "kuro")):
+            return
+        token = self.old_token = object()
+
+        def done(view, res):
+            try:
+                tex = view.get_snapshot_finish(res)
+            except GLib.Error:
+                return
+            if token is self.old_token and not self.committed:     # too late once the new page is in
+                self.old_pic = tex
+        self.committed = False
+        self.view.get_snapshot(WebKit.SnapshotRegion.VISIBLE, WebKit.SnapshotOptions.NONE, None, done)
+
+    def _transition_go(self):
+        self.committed = True
+        tex, self.old_pic = getattr(self, "old_pic", None), None
+        if tex is None:
+            return
+        self.fx.hold(tex)
+        mode = "slide" if getattr(self, "nav_dir", 0) else "fade"
+        GLib.timeout_add(90, lambda: self.fx.play(mode, tex, 300 if mode == "slide" else 260,
+                                                  direction=1 if self.nav_dir < 0 else -1) and False)
+
     def _create(self, view, _action):
         new = WebKit.WebView(related_view=view)
+        self.related = True             # shares a web process with the new tab now
         tab = self.win.add_tab(self.space, view=new, after=self, select=False)
+        tab.folder = self.folder
         return tab.view
 
     def destroy(self):
@@ -687,25 +995,55 @@ class Tab:
         self.win.deck.remove(self.holder)
 
 
+FOLDER_COLOURS = ["#E11D2E", "#F59E0B", "#22C55E", "#3B82F6", "#8B5CF6", "#EC4899"]
+
+
+def shrink_texture(win, tex, width):
+    """A copy of TEX at WIDTH pixels wide (previews keep little memory)."""
+    renderer = win.get_renderer() if win else None
+    if renderer is None or tex.get_width() <= width:
+        return tex
+    h = max(1, round(tex.get_height() * width / tex.get_width()))
+    snap = Gtk.Snapshot()
+    snap.append_scaled_texture(tex, Gsk.ScalingFilter.TRILINEAR, rect(0, 0, width, h))
+    node = snap.to_node()
+    return renderer.render_texture(node, rect(0, 0, width, h)) if node else tex
+
+
 class TabRow(Gtk.ListBoxRow):
     def __init__(self, tab):
         super().__init__(css_classes=["kuro-tab"])
         self.tab = tab
         box = Gtk.Box(spacing=8, margin_start=8, margin_end=4, margin_top=5, margin_bottom=5)
+        self.dot = Gtk.Label(use_markup=True, visible=False)
         self.icon = Gtk.Image(pixel_size=16, icon_name="web-browser-symbolic")
         self.spin = Gtk.Spinner(visible=False)
         self.label = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self.zzz = Gtk.Label(label="💤", visible=False, tooltip_text="Asleep: its memory is free. Opens again "
+                                                                     "where you left it")
         self.badge = Gtk.Image(icon_name="audio-volume-high-symbolic", visible=False, css_classes=["dim-label"])
         self.split = Gtk.Image(icon_name="view-dual-symbolic", visible=False, css_classes=["dim-label"])
         close = Gtk.Button(icon_name="window-close-symbolic", css_classes=["flat", "circular", "tab-close"],
                            tooltip_text="Close tab (Ctrl+W)", valign=Gtk.Align.CENTER)
         close.connect("clicked", lambda *_: tab.win.close_tab(tab))
-        for w in (self.icon, self.spin, self.label, self.badge, self.split, close):
+        for w in (self.dot, self.icon, self.spin, self.label, self.zzz, self.badge, self.split, close):
             box.append(w)
         self.set_child(box)
         click = Gtk.GestureClick(button=0)
         click.connect("pressed", self._pressed)
         self.add_controller(click)
+        hover = Gtk.EventControllerMotion()
+        hover.connect("enter", lambda *_: tab.win.preview_later(self))
+        hover.connect("leave", lambda *_: tab.win.preview_cancel(self))
+        self.add_controller(hover)
+        drag = Gtk.DragSource(actions=Gdk.DragAction.MOVE)
+        drag.connect("prepare", lambda *_: (tab.win.preview_cancel(self),
+                                            Gdk.ContentProvider.new_for_value(f"kuro-tab:{id(tab)}"))[1])
+        drag.connect("drag-begin", lambda src, _d: src.set_icon(Gtk.WidgetPaintable.new(self), 20, 14))
+        self.add_controller(drag)
+        drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
+        drop.connect("drop", lambda _t, val, _x, y: tab.win.drop_tab(val, before=tab, after=y > self.get_height() / 2))
+        self.add_controller(drop)
         self.update()
 
     def _pressed(self, gesture, _n, x, y):
@@ -718,18 +1056,61 @@ class TabRow(Gtk.ListBoxRow):
     def update(self):
         t, v = self.tab, self.tab.view
         self.label.set_text(t.title())
-        self.set_tooltip_text(f"{t.title()}\n{t.uri()}")
+        self.set_tooltip_text(None)
         fav = v.get_favicon()
         if fav:
             self.icon.set_from_paintable(fav)
         else:
             self.icon.set_from_icon_name("view-pin-symbolic" if t.pinned else "web-browser-symbolic")
-        loading = v.is_loading()
+        loading = v.is_loading() and not t.asleep
         self.spin.set_visible(loading)
         self.spin.set_spinning(loading)
         self.icon.set_visible(not loading)
+        self.zzz.set_visible(t.asleep)
+        if t.asleep:
+            self.add_css_class("asleep")
+        else:
+            self.remove_css_class("asleep")
         self.badge.set_visible(v.is_playing_audio())
-        self.split.set_visible(t.win.right is t)
+        self.split.set_visible(t in t.win.extra)
+
+
+class FolderRow(Gtk.ListBoxRow):
+    """A folder in the sidebar: click to fold it open or shut, drop tabs on it, right-click to change it."""
+
+    def __init__(self, win, space, folder):
+        super().__init__(css_classes=["kuro-folder"], selectable=False, activatable=True)
+        self.win, self.space, self.folder = win, space, folder
+        box = Gtk.Box(spacing=8, margin_start=8, margin_end=8, margin_top=4, margin_bottom=4)
+        self.chev = Gtk.Image(icon_name="go-next-symbolic", css_classes=["chevron"])
+        self.dot = Gtk.Label(use_markup=True)
+        self.name = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, css_classes=["heading"])
+        self.count = Gtk.Label(css_classes=["dim-label", "caption"])
+        for w in (self.chev, self.dot, self.name, self.count):
+            box.append(w)
+        self.set_child(box)
+        click = Gtk.GestureClick(button=3)
+        click.connect("pressed", lambda _g, _n, x, y: win.folder_menu(space, folder, self, x, y))
+        self.add_controller(click)
+        drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
+        drop.connect("enter", lambda *_: (self.add_css_class("drop-here"), Gdk.DragAction.MOVE)[1])
+        drop.connect("leave", lambda *_: self.remove_css_class("drop-here"))
+        drop.connect("drop", lambda _t, val, *_: (self.remove_css_class("drop-here"),
+                                                  win.drop_tab(val, folder=folder["id"]))[1])
+        self.add_controller(drop)
+        self.update()
+
+    def update(self):
+        f = self.folder
+        col = f.get("color") if re.match(r"^#[0-9a-fA-F]{6}$", str(f.get("color", ""))) else FOLDER_COLOURS[0]
+        self.dot.set_markup(f"<span foreground='{col}'>●</span>")
+        self.name.set_text(f.get("name") or "Folder")
+        n = sum(1 for t in self.space.tabs if t.folder == f["id"])
+        self.count.set_text(str(n))
+        if f.get("open", True):
+            self.chev.add_css_class("open")
+        else:
+            self.chev.remove_css_class("open")
 
 
 # --------------------------------------------------------------------------------------------- picture-in-picture
@@ -767,7 +1148,8 @@ class PipWindow(Gtk.Window):
         super().__init__(application=tab.win.app, title="Picture-in-Picture", decorated=False,
                          default_width=480, default_height=270, css_classes=["kuro-pip"])
         self.tab = tab
-        tab.holder.remove(tab.view)
+        tab.stage.set_child(None)
+        tab.stage.set_visible(False)
         self.placeholder = Adw.StatusPage(icon_name="view-paged-symbolic", title="Playing in picture-in-picture",
                                           hexpand=True, vexpand=True)
         back = Gtk.Button(label="Bring it back", css_classes=["pill", "suggested-action"], halign=Gtk.Align.CENTER)
@@ -806,7 +1188,8 @@ class PipWindow(Gtk.Window):
         tab.view.evaluate_javascript(PIP_OFF, -1, None, None, None, None, None)
         self.get_child().set_child(None)
         tab.holder.remove(self.placeholder)
-        tab.holder.append(tab.view)
+        tab.stage.set_child(tab.view)
+        tab.stage.set_visible(True)
         tab.pip = None
         tab.row.update()
         return False
@@ -889,6 +1272,10 @@ class BarLook:
     def wanted_uri(self):
         if not self.win.app.conf["bar_wallpaper"]:
             return None
+        sp = self.win.space
+        own = sp.d.get("wallpaper") if sp is not None else None
+        if isinstance(own, str) and own and os.path.exists(own):
+            return own
         env = os.environ.get("KURO_BROWSER_WALLPAPER")
         if env is not None:
             return env or None
@@ -1090,15 +1477,17 @@ class EmberLine(Gtk.Widget):
         x, a = w * self.shown, max(self.alpha, 0)
         if x < 1 or a <= 0:
             return
+        c = getattr(self.get_root(), "accent", (0.88, 0.11, 0.18))
+        lit = tuple(v + (1 - v) * 0.35 for v in c)
+        hot = tuple(v + (1 - v) * 0.7 for v in c)
         s.append_linear_gradient(rect(0, 0, x, 3), point(0, 0), point(x, 0),
-                                 stops((0, rgba(0.88, 0.11, 0.18, 0)), (0.5, rgba(1, 0.27, 0.33, 0.8 * a)),
-                                       (1, rgba(1, 0.5, 0.42, a))))
+                                 stops((0, rgba(*c, 0)), (0.5, rgba(*lit, 0.8 * a)), (1, rgba(*hot, a))))
         s.append_linear_gradient(rect(0, 3, x, 5), point(0, 3), point(0, 8),     # soft glow under the trail
-                                 stops((0, rgba(1, 0.27, 0.33, 0.28 * a)), (1, rgba(1, 0.27, 0.33, 0))))
+                                 stops((0, rgba(*lit, 0.28 * a)), (1, rgba(*lit, 0))))
         r = 9 + 1.8 * math.sin(self.phase * 13) + 0.9 * math.sin(self.phase * 31)
         s.append_radial_gradient(rect(x - 20, 0, 40, 12), point(x, 1.5), r * 1.4, r, 0, 1,
-                                 stops((0, rgba(1, 0.96, 0.88, a)), (0.18, rgba(1, 0.62, 0.45, 0.95 * a)),
-                                       (0.5, rgba(1, 0.3, 0.33, 0.45 * a)), (1, rgba(1, 0.27, 0.33, 0))))
+                                 stops((0, rgba(1, 0.97, 0.92, a)), (0.18, rgba(*hot, 0.95 * a)),
+                                       (0.5, rgba(*lit, 0.45 * a)), (1, rgba(*c, 0))))
 
 
 class InkSlash(Gtk.Widget):
@@ -1132,32 +1521,801 @@ class InkSlash(Gtk.Widget):
         s.save()
         s.translate(point(x, 0))
         s.transform(Gsk.Transform.new().skew(-26, 0))
+        c = getattr(self.get_root(), "accent", (0.88, 0.11, 0.18))
+        lit = tuple(v + (1 - v) * 0.3 for v in c)
         s.append_linear_gradient(rect(0, 3, 26, h - 6), point(0, 0), point(26, 0),
-                                 stops((0, rgba(1, 0.27, 0.33, 0)), (0.35, rgba(1, 0.27, 0.33, a)),
-                                       (1, rgba(0.88, 0.11, 0.18, a))))
-        s.append_color(rgba(1, 0.55, 0.5, 0.7 * a), rect(-12, 6, 5, h - 12))
+                                 stops((0, rgba(*lit, 0)), (0.35, rgba(*lit, a)), (1, rgba(*c, a))))
+        s.append_color(rgba(*(v + (1 - v) * 0.5 for v in c), 0.7 * a), rect(-12, 6, 5, h - 12))
         s.restore()
+
+
+# --------------------------------------------------------------------------------------------- transitions
+class TransitionLayer(Gtk.Widget):
+    """Drawn over one page for a moment: the old page fading or sliding away, or a new tab zooming out of the
+    + button. Gone (and not drawing) the rest of the time."""
+
+    def __init__(self, stage):
+        super().__init__(can_target=False, visible=False)
+        self.stage = stage
+        self.mode, self.tex, self.p = None, None, 1.0
+        self.dir = 1
+        self.from_rect = None
+        self.colour = (0.88, 0.11, 0.18)
+        self.anim = Adw.TimedAnimation.new(self, 0, 1, 300, Adw.CallbackAnimationTarget.new(self._step))
+        self.anim.connect("done", lambda *_: self.set_visible(False))
+
+    def _step(self, v):
+        self.p = v
+        self.queue_draw()
+
+    def play(self, mode, tex=None, ms=280, direction=1, from_rect=None, colour=None):
+        if not motion_on():
+            return
+        self.mode, self.tex, self.dir, self.from_rect = mode, tex, direction, from_rect
+        if colour:
+            self.colour = colour
+        self.p = 0.0
+        self.set_visible(True)
+        self.anim.set_duration(ms)
+        self.anim.set_easing(Adw.Easing.EASE_OUT_CUBIC)
+        self.anim.reset()
+        self.anim.play()
+
+    def hold(self, tex):
+        """Show TEX (the old page) still, until play() takes it away."""
+        if not motion_on() or tex is None:
+            return
+        self.anim.reset()
+        self.mode, self.tex, self.p = "fade", tex, 0.0
+        self.set_visible(True)
+        self.queue_draw()
+
+    def do_snapshot(self, s):
+        w, h = self.get_width(), self.get_height()
+        p = self.p
+        if self.mode in ("fade", "slide") and self.tex is not None:
+            s.push_opacity(max(0.0, 1 - p) if self.mode == "fade" else max(0.0, 1 - p * 0.8))
+            x = w * 0.35 * p * self.dir if self.mode == "slide" else 0
+            s.append_texture(self.tex, rect(x, 0, w, h))
+            s.pop()
+            if self.mode == "slide":          # a soft shadow on the edge the page slides away from
+                edge = x if self.dir > 0 else x + w
+                s.append_linear_gradient(rect(edge - 24, 0, 24, h), point(edge - 24, 0), point(edge, 0),
+                                         stops((0, rgba(0, 0, 0, 0)), (1, rgba(0, 0, 0, 0.25 * (1 - p)))))
+        elif self.mode == "zoom" and self.from_rect is not None:
+            fx, fy, fw, fh = self.from_rect
+            e = p
+            r = rect(fx + (0 - fx) * e, fy + (0 - fy) * e, fw + (w - fw) * e, fh + (h - fh) * e)
+            c = self.colour
+            rr = Gsk.RoundedRect()
+            rad = 14 * (1 - e)
+            size = Graphene.Size().init(rad, rad)
+            rr.init(r, size, size, size, size)
+            s.push_rounded_clip(rr)
+            s.append_color(rgba(*c, 0.35 * (1 - e) ** 1.3), r)
+            s.pop()
+            s.append_border(rr, [2, 2, 2, 2], [rgba(*c, 0.8 * (1 - e))] * 4)
+
+
+class SpaceWipe(Gtk.Widget):
+    """Switching Spaces: a ring of the new Space's colour sweeps out from its button across the window."""
+
+    def __init__(self):
+        super().__init__(can_target=False, visible=False)
+        self.cx = self.cy = 0
+        self.colour = (0.88, 0.11, 0.18)
+        self.p = 1.0
+        self.anim = Adw.TimedAnimation.new(self, 0, 1, 560, Adw.CallbackAnimationTarget.new(self._step))
+        self.anim.set_easing(Adw.Easing.EASE_OUT_QUAD)
+        self.anim.connect("done", lambda *_: self.set_visible(False))
+
+    def _step(self, v):
+        self.p = v
+        self.queue_draw()
+
+    def play(self, x, y, colour):
+        if not motion_on():
+            return
+        self.cx, self.cy, self.colour = x, y, colour
+        self.set_visible(True)
+        self.anim.reset()
+        self.anim.play()
+
+    def do_snapshot(self, s):
+        w, h = self.get_width(), self.get_height()
+        far = math.hypot(max(self.cx, w - self.cx), max(self.cy, h - self.cy))
+        r = max(1.0, far * self.p * 1.05)
+        c, a = self.colour, (1 - self.p) ** 1.2
+        s.append_radial_gradient(rect(0, 0, w, h), point(self.cx, self.cy), r, r, 0, 1,
+                                 stops((0, rgba(*c, 0.10 * a)), (0.82, rgba(*c, 0.22 * a)), (0.96, rgba(*c, 0.55 * a)),
+                                       (1, rgba(*c, 0))))
+
+
+def hex_rgb(h, default=(0.88, 0.11, 0.18)):
+    m = re.match(r"^#([0-9a-fA-F]{6})$", str(h or ""))
+    if not m:
+        return default
+    v = m.group(1)
+    return tuple(int(v[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+SPACE_ACCENTS = {"personal": "#E11D2E", "study": "#3B82F6", "private": "#8B5CF6"}
+ACCENT_CHOICES = ["#E11D2E", "#F97316", "#F59E0B", "#22C55E", "#14B8A6", "#3B82F6", "#8B5CF6", "#EC4899"]
+DARK_CSS = ("html { filter: invert(0.9) hue-rotate(180deg) !important; background: #fff !important; }"
+            " img, video, picture, canvas, iframe, embed, object, svg image, [style*='background-image'] "
+            "{ filter: invert(1) hue-rotate(180deg) !important; }")
+
+
+def safe_selector(sel):
+    """A CSS selector from the Zap picker, or None if it could break out of its rule."""
+    sel = (sel or "").strip()
+    if not sel or len(sel) > 300 or any(c in sel for c in "{}@;<") or "/*" in sel:
+        return None
+    return sel
+
+
+def site_patterns(host):
+    """URL patterns (WebKit allow-list) for a site and its subdomains."""
+    host = host.lower().removeprefix("www.")
+    return [f"*://{host}/*", f"*://*.{host}/*"]
+
+
+# Zap mode, in Kuro's own script world: outline what's under the pointer; a click hides it (and remembers it).
+ZAP_JS = r"""(() => {
+  if (window.__kuroZap) return 'on';
+  const post = m => window.webkit.messageHandlers.kuroBar.postMessage(JSON.stringify(m));
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid ACCENT;' +
+    'background:ACCENT22;border-radius:6px;transition:all .08s ease-out;box-shadow:0 0 0 4000px rgba(0,0,0,.08)';
+  const tag = document.createElement('div');
+  tag.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;background:ACCENT;color:#fff;' +
+    'font:700 11px system-ui;padding:3px 8px;border-radius:999px';
+  document.documentElement.append(box, tag);
+  let cur = null;
+  const ok = c => c && !/\d{3,}|^(js-|is-|has-)|--|__/.test(c) && c.length < 30;
+  const sel = el => {
+    const parts = [];
+    for (let e = el, d = 0; e && e.nodeType === 1 && e !== document.documentElement && d < 5; e = e.parentElement, d++) {
+      if (e.id && /^[a-zA-Z][\w-]{1,40}$/.test(e.id) && !/\d{3,}/.test(e.id)) { parts.unshift('#' + CSS.escape(e.id)); break; }
+      let s = e.tagName.toLowerCase();
+      const cls = [...e.classList].filter(ok).slice(0, 2);
+      if (cls.length) s += '.' + cls.map(CSS.escape).join('.');
+      const sib = e.parentElement ? [...e.parentElement.children].filter(x => x.tagName === e.tagName) : [];
+      if (!cls.length && sib.length > 1) s += `:nth-of-type(${sib.indexOf(e) + 1})`;
+      parts.unshift(s);
+      const q = parts.join(' > ');
+      try { if (document.querySelectorAll(q).length === 1) return q; } catch (x) {}
+    }
+    return parts.join(' > ');
+  };
+  const move = ev => {
+    const el = document.elementFromPoint(ev.clientX, ev.clientY);
+    if (!el || el === box || el === tag || el === document.body || el === document.documentElement) return;
+    cur = el;
+    const r = el.getBoundingClientRect();
+    Object.assign(box.style, {left: r.left - 3 + 'px', top: r.top - 3 + 'px', width: r.width + 6 + 'px',
+      height: r.height + 6 + 'px'});
+    tag.textContent = '✂ ' + el.tagName.toLowerCase() + (el.classList[0] ? '.' + el.classList[0] : '');
+    Object.assign(tag.style, {left: Math.max(4, r.left) + 'px', top: Math.max(4, r.top - 26) + 'px'});
+  };
+  const stop = () => {
+    removeEventListener('mousemove', move, true); removeEventListener('click', click, true);
+    removeEventListener('keydown', key, true); box.remove(); tag.remove(); window.__kuroZap = 0;
+    post({k: 'zap-done', page: location.href});
+  };
+  const click = ev => {
+    ev.preventDefault(); ev.stopPropagation();
+    if (!cur) return;
+    const s = sel(cur), el = cur;
+    el.style.transition = 'transform .25s ease-in, opacity .25s ease-in';
+    el.style.transform = 'scale(.92)'; el.style.opacity = '0';
+    setTimeout(() => { el.style.display = 'none'; }, 260);
+    post({k: 'zap', page: location.href, sel: s, what: tag.textContent.slice(2)});
+  };
+  const key = ev => { if (ev.key === 'Escape') { ev.preventDefault(); stop(); } };
+  addEventListener('mousemove', move, true); addEventListener('click', click, true);
+  addEventListener('keydown', key, true);
+  window.__kuroZap = {stop};
+  return 'on';
+})()"""
+
+
+# --------------------------------------------------------------------------------------------- grid split
+def grid_rects(n, w, h, gap=6):
+    """Where N pages go: 1 full, 2 side by side, 3 one big on the left and two stacked, 4 in a 2×2 grid."""
+    hw, hh = (w - gap) / 2, (h - gap) / 2
+    if n <= 1:
+        return [(0, 0, w, h)]
+    if n == 2:
+        return [(0, 0, hw, h), (hw + gap, 0, hw, h)]
+    if n == 3:
+        return [(0, 0, hw, h), (hw + gap, 0, hw, hh), (hw + gap, hh + gap, hw, hh)]
+    return [(0, 0, hw, hh), (hw + gap, 0, hw, hh), (0, hh + gap, hw, hh), (hw + gap, hh + gap, hw, hh)][:n]
+
+
+class GridDeck(Gtk.Widget):
+    """Holds every tab's page for its whole life (WebKit pages must never leave the window) and lays out the ones
+    on screen in a grid. Drop a tab on it to put that tab in a slot; drop it on the right or bottom edge to add a
+    slot."""
+
+    def __init__(self, win):
+        super().__init__(hexpand=True, vexpand=True, overflow=Gtk.Overflow.HIDDEN)
+        self.win = win
+        self.order = []           # holders on screen, in slot order
+        self.hint = None          # (x, y, w, h) drop highlight
+        drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
+        drop.connect("motion", self._motion)
+        drop.connect("leave", lambda *_: self._set_hint(None))
+        drop.connect("drop", self._drop)
+        self.add_controller(drop)
+
+    def __iter__(self):
+        c = self.get_first_child()
+        while c is not None:
+            yield c
+            c = c.get_next_sibling()
+
+    def append(self, w):
+        w.set_parent(self)
+
+    def remove(self, w):
+        if w in self.order:
+            self.order.remove(w)
+        if w.get_parent() is self:
+            w.unparent()
+
+    def do_dispose(self):
+        for c in list(self):
+            c.unparent()
+        Gtk.Widget.do_dispose(self)
+
+    def do_measure(self, orientation, for_size):
+        return 0, 0, -1, -1
+
+    def do_size_allocate(self, w, h, baseline):
+        shown = [c for c in self.order if c.get_parent() is self and c.get_visible()]
+        for c, (x, y, cw, ch) in zip(shown, grid_rects(len(shown), w, h)):
+            c.allocate(max(1, int(cw)), max(1, int(ch)), -1, Gsk.Transform.new().translate(point(int(x), int(y))))
+        for c in self:
+            if c.get_visible() and c not in shown:
+                c.allocate(1, 1, -1, None)
+
+    def do_snapshot(self, s):
+        for c in self:
+            self.snapshot_child(c, s)
+        if self.hint:
+            x, y, w, h = self.hint
+            c = self.win.accent
+            s.append_color(rgba(*c, 0.18), rect(x, y, w, h))
+            rr = Gsk.RoundedRect()
+            sz = Graphene.Size().init(12, 12)
+            rr.init(rect(x + 2, y + 2, w - 4, h - 4), sz, sz, sz, sz)
+            s.append_border(rr, [3, 3, 3, 3], [rgba(*c, 0.9)] * 4)
+
+    def _slot_at(self, x, y):
+        """(slot index, adds a slot?) for a drop at x, y."""
+        w, h = self.get_width(), self.get_height()
+        n = len(self.order)
+        if n < 4 and (x > w * 0.82 or (n >= 2 and y > h * 0.82)):
+            return n, True
+        for i, (rx, ry, rw, rh) in enumerate(grid_rects(n, w, h)):
+            if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                return i, False
+        return 0, False
+
+    def _set_hint(self, r):
+        if r != self.hint:
+            self.hint = r
+            self.queue_draw()
+
+    def _motion(self, _t, x, y):
+        w, h = self.get_width(), self.get_height()
+        i, add = self._slot_at(x, y)
+        if add:
+            rects = grid_rects(len(self.order) + 1, w, h)
+            self._set_hint(rects[-1])
+        else:
+            self._set_hint(grid_rects(len(self.order), w, h)[i])
+        return Gdk.DragAction.MOVE
+
+    def _drop(self, _t, val, x, y):
+        self._set_hint(None)
+        tab = self.win.tab_by_key(val)
+        if tab is None or tab.space is not self.win.space:
+            return False
+        i, add = self._slot_at(x, y)
+        self.win.put_in_slot(tab, i, add)
+        return True
+
+
+# --------------------------------------------------------------------------------------------- media → MPRIS
+MPRIS_XML = """<node>
+<interface name="org.mpris.MediaPlayer2"><method name="Raise"/><method name="Quit"/>
+ <property name="CanQuit" type="b" access="read"/><property name="CanRaise" type="b" access="read"/>
+ <property name="HasTrackList" type="b" access="read"/><property name="Identity" type="s" access="read"/>
+ <property name="DesktopEntry" type="s" access="read"/>
+ <property name="SupportedUriSchemes" type="as" access="read"/><property name="SupportedMimeTypes" type="as" access="read"/>
+</interface>
+<interface name="org.mpris.MediaPlayer2.Player">
+ <method name="Next"/><method name="Previous"/><method name="Pause"/><method name="PlayPause"/><method name="Stop"/>
+ <method name="Play"/><method name="Seek"><arg type="x" direction="in"/></method>
+ <method name="SetPosition"><arg type="o" direction="in"/><arg type="x" direction="in"/></method>
+ <method name="OpenUri"><arg type="s" direction="in"/></method>
+ <signal name="Seeked"><arg type="x"/></signal>
+ <property name="PlaybackStatus" type="s" access="read"/><property name="Rate" type="d" access="read"/>
+ <property name="Metadata" type="a{sv}" access="read"/><property name="Volume" type="d" access="read"/>
+ <property name="Position" type="x" access="read"/><property name="MinimumRate" type="d" access="read"/>
+ <property name="MaximumRate" type="d" access="read"/><property name="CanGoNext" type="b" access="read"/>
+ <property name="CanGoPrevious" type="b" access="read"/><property name="CanPlay" type="b" access="read"/>
+ <property name="CanPause" type="b" access="read"/><property name="CanSeek" type="b" access="read"/>
+ <property name="CanControl" type="b" access="read"/>
+</interface></node>"""
+MEDIA_JS = r"""(() => {
+  const els = [...document.querySelectorAll('video, audio')];
+  const m = els.find(e => !e.paused && !e.ended) || els.find(e => e.currentTime > 0) || els[0];
+  if (!m) return 0;
+  ACTION;
+  return 1;
+})()"""
+MEDIA_ACTIONS = {"play": "m.play().catch(() => {})", "pause": "m.pause()",
+                 "toggle": "m.paused ? m.play().catch(() => {}) : m.pause()", "stop": "m.pause()",
+                 "next": "document.querySelector('.ytp-next-button')?.click()",
+                 "previous": "m.currentTime > 3 ? (m.currentTime = 0) : history.back()"}
+
+
+class MediaBridge:
+    """Puts whatever is playing in a tab on the session bus as an MPRIS player ("Kuro Browser"), so Kuro's Dynamic
+    Island, media widget and the media keys show and control it. The name only exists while something plays."""
+    PATH = "/org/mpris/MediaPlayer2"
+
+    def __init__(self, win):
+        self.win = win
+        self.tab, self.meta = None, None
+        self.own_id = 0
+        self.conn = None
+        self.reg = []
+        self.info = Gio.DBusNodeInfo.new_for_xml(MPRIS_XML)
+        self.name = os.environ.get("KURO_MPRIS_NAME", "org.mpris.MediaPlayer2.KuroBrowser")
+        self._gone_id = 0
+        self.track = 0
+
+    def update(self, tab, m):
+        if m and (m.get("playing") or tab is self.tab):
+            if tab is not self.tab or (self.meta or {}).get("title") != m.get("title"):
+                self.track += 1
+            self.tab, self.meta = tab, m
+            self._publish()
+        elif tab is self.tab and not m:
+            self.forget(tab)
+
+    def forget(self, tab):
+        if tab is not self.tab or not self.meta:
+            return
+        self.meta = dict(self.meta or {}, playing=False)
+        self._changed()
+        if self._gone_id:
+            GLib.source_remove(self._gone_id)
+        self._gone_id = GLib.timeout_add_seconds(4, self._drop)
+
+    def _drop(self):
+        self._gone_id = 0
+        if self.meta and self.meta.get("playing"):
+            return GLib.SOURCE_REMOVE
+        self.tab = self.meta = None
+        for rid in self.reg:
+            self.conn.unregister_object(rid)
+        self.reg = []
+        if self.own_id:
+            Gio.bus_unown_name(self.own_id)
+        self.own_id, self.conn = 0, None
+        return GLib.SOURCE_REMOVE
+
+    def playing_video(self, tab):
+        return tab is self.tab and bool(self.meta) and self.meta.get("playing") and self.meta.get("video")
+
+    def _publish(self):
+        if self._gone_id:
+            GLib.source_remove(self._gone_id)
+            self._gone_id = 0
+        if self.own_id:
+            self._changed()
+            return
+
+        def acquired(conn, _name):
+            self.conn = conn
+            for iface in self.info.interfaces:
+                self.reg.append(conn.register_object(self.PATH, iface, self._call, self._get, None))
+            self._changed()
+        self.own_id = Gio.bus_own_name(Gio.BusType.SESSION, self.name, Gio.BusNameOwnerFlags.NONE, acquired,
+                                       None, None)
+
+    def metadata(self):
+        m = self.meta or {}
+        md = {"mpris:trackid": GLib.Variant("o", f"/os/bapirlo/Browser/track/{self.track}"),
+              "xesam:title": GLib.Variant("s", str(m.get("title") or "Kuro Browser")[:200]),
+              "xesam:artist": GLib.Variant("as", [str(m.get("artist") or "")[:100]]),
+              "xesam:url": GLib.Variant("s", self.tab.uri() if self.tab else "")}
+        art = str(m.get("art") or "")
+        if art.startswith(("https://", "http://")):
+            md["mpris:artUrl"] = GLib.Variant("s", art)
+        return md
+
+    def _get(self, _c, _s, _p, iface, prop):
+        m = self.meta or {}
+        val = {"CanQuit": GLib.Variant("b", False), "CanRaise": GLib.Variant("b", True),
+               "HasTrackList": GLib.Variant("b", False), "Identity": GLib.Variant("s", "Kuro Browser"),
+               "DesktopEntry": GLib.Variant("s", APP_ID), "SupportedUriSchemes": GLib.Variant("as", []),
+               "SupportedMimeTypes": GLib.Variant("as", []),
+               "PlaybackStatus": GLib.Variant("s", "Playing" if m.get("playing") else "Paused" if m else "Stopped"),
+               "Rate": GLib.Variant("d", 1.0), "MinimumRate": GLib.Variant("d", 1.0),
+               "MaximumRate": GLib.Variant("d", 1.0), "Volume": GLib.Variant("d", 1.0),
+               "Position": GLib.Variant("x", 0), "Metadata": GLib.Variant("a{sv}", self.metadata()),
+               "CanGoNext": GLib.Variant("b", bool(m.get("next"))), "CanGoPrevious": GLib.Variant("b", bool(m)),
+               "CanPlay": GLib.Variant("b", bool(m)), "CanPause": GLib.Variant("b", bool(m)),
+               "CanSeek": GLib.Variant("b", False), "CanControl": GLib.Variant("b", True)}
+        return val.get(prop)
+
+    def _changed(self):
+        if not self.conn:
+            return
+        props = {k: self._get(None, None, None, None, k) for k in
+                 ("PlaybackStatus", "Metadata", "CanGoNext", "CanGoPrevious", "CanPlay", "CanPause")}
+        self.conn.emit_signal(None, self.PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                              GLib.Variant("(sa{sv}as)", ("org.mpris.MediaPlayer2.Player", props, [])))
+
+    def _call(self, _c, _s, _p, _iface, method, _params, inv):
+        act = {"Play": "play", "Pause": "pause", "PlayPause": "toggle", "Stop": "stop", "Next": "next",
+               "Previous": "previous"}.get(method)
+        if method == "Raise" and self.tab:
+            self.win.select(self.tab)
+            self.win.present()
+        elif act:
+            self.control(act)
+        inv.return_value(None)
+
+    def control(self, act):
+        tab = self.tab
+        if tab is None:
+            return
+        if act in ("play", "toggle") and tab.pip is None and tab.asleep:
+            tab.wake()
+        tab.view.evaluate_javascript(MEDIA_JS.replace("ACTION", MEDIA_ACTIONS[act]), -1, "kuro", None, None, None)
+
+
+# --------------------------------------------------------------------------------------------- sign-ins (GNOME Keyring)
+LOGIN_SCHEMA = Secret.Schema.new("os.bapirlo.Browser.Login", Secret.SchemaFlags.NONE, {
+    "origin": Secret.SchemaAttributeType.STRING, "username": Secret.SchemaAttributeType.STRING,
+    "space": Secret.SchemaAttributeType.STRING})
+
+
+def login_origin(url):
+    """scheme://host[:port] of a page where sign-ins may be kept: https, or plain http on this machine/LAN."""
+    try:
+        u = urlsplit(url or "")
+    except ValueError:
+        return None
+    if u.scheme == "https" or (u.scheme == "http" and is_local(u.hostname or "")):
+        return f"{u.scheme}://{u.netloc.lower()}" if u.hostname else None
+    return None
+
+
+class Logins:
+    """Passwords in GNOME Keyring (unlocked with your login), kept per site and per Space. Never for Private."""
+
+    @staticmethod
+    def save(origin, user, password, space, done=None):
+        attrs = {"origin": origin, "username": user, "space": space}
+
+        def stored(_src, res):
+            try:
+                ok = Secret.password_store_finish(res)
+            except GLib.Error as e:
+                ok = False
+                print(f"kuro-browser: keyring: {e.message}", file=sys.stderr)
+            if done:
+                done(ok)
+        Secret.password_store(LOGIN_SCHEMA, attrs, Secret.COLLECTION_DEFAULT,
+                              f"Kuro Browser: {user or '(no name)'} on {urlsplit(origin).hostname}", password, None,
+                              stored)
+
+    @staticmethod
+    def users(origin, space, done):
+        def found(_src, res):
+            try:
+                items = Secret.password_search_finish(res)
+            except GLib.Error:
+                items = []
+            done(sorted({i.get_attributes().get("username", "") for i in items}))
+        Secret.password_search(LOGIN_SCHEMA, {"origin": origin, "space": space}, Secret.SearchFlags.ALL, None, found)
+
+    @staticmethod
+    def password(origin, user, space, done):
+        def got(_src, res):
+            try:
+                done(Secret.password_lookup_finish(res))
+            except GLib.Error:
+                done(None)
+        Secret.password_lookup(LOGIN_SCHEMA, {"origin": origin, "username": user, "space": space}, None, got)
+
+
+# --------------------------------------------------------------------------------------------- reader + voice
+# Runs in Kuro's own script world: finds the article (the block with the most paragraph text) and returns it as a
+# list of plain blocks. Only these tags and only href/src/alt survive; nothing from the page runs in the reader.
+READER_JS = r"""(() => {
+  const OK = new Set(['P','H1','H2','H3','H4','H5','H6','UL','OL','LI','BLOCKQUOTE','PRE','CODE','EM','STRONG',
+    'B','I','A','IMG','FIGURE','FIGCAPTION','TABLE','THEAD','TBODY','TR','TD','TH','BR','HR','SUP','SUB','SPAN']);
+  const DROP = 'script,style,noscript,iframe,form,button,input,select,textarea,nav,aside,footer,header,svg,canvas,' +
+    '[aria-hidden=true],[hidden],.ad,.ads,.advert,.share,.social,.comments,.related,.newsletter';
+  const score = new Map();
+  for (const p of document.querySelectorAll('p, pre, li, blockquote')) {
+    const n = (p.innerText || '').trim().length;
+    if (n < 40) continue;
+    let el = p.parentElement, w = 1;
+    for (let d = 0; el && d < 3; d++, el = el.parentElement, w /= 2) score.set(el, (score.get(el) || 0) + n * w);
+  }
+  let best = document.querySelector('article') || document.body, top = 0;
+  for (const [el, s] of score) if (s > top) { top = s; best = el; }
+  const root = best.cloneNode(true);
+  root.querySelectorAll(DROP).forEach(e => e.remove());
+  const clean = el => {
+    for (const c of [...el.children]) {
+      if (!OK.has(c.tagName)) { if (['DIV','SECTION','ARTICLE','MAIN'].includes(c.tagName)) { clean(c);
+          c.replaceWith(...c.childNodes); } else if ((c.innerText || '').trim()) { clean(c); c.replaceWith(...c.childNodes); }
+        else c.remove(); continue; }
+      for (const a of [...c.attributes]) if (!['href','src','alt'].includes(a.name)) c.removeAttribute(a.name);
+      if (c.tagName === 'A') { if (/^https?:/.test(c.href)) c.setAttribute('href', c.href); else c.removeAttribute('href'); }
+      if (c.tagName === 'IMG') { const s = c.currentSrc || c.src; if (/^https?:/.test(s)) c.setAttribute('src', s);
+        else c.remove(); }
+      clean(c);
+    }
+  };
+  clean(root);
+  const blocks = [];
+  const BLOCK = new Set(['P','H1','H2','H3','H4','H5','H6','UL','OL','BLOCKQUOTE','PRE','FIGURE','TABLE','HR']);
+  for (const n of [...root.childNodes]) {
+    if (n.nodeType === 3) { const t = n.textContent.trim(); if (t.length > 1) blocks.push({t:'P', h:'', x:t}); continue; }
+    if (n.nodeType !== 1) continue;
+    const tag = BLOCK.has(n.tagName) ? n.tagName : 'P';
+    const x = (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!x && n.tagName !== 'FIGURE' && n.tagName !== 'HR' && !n.querySelector?.('img')) continue;
+    blocks.push({t: tag, h: n.innerHTML, x});
+  }
+  const meta = n => document.querySelector(`meta[property="${n}"],meta[name="${n}"]`)?.content || '';
+  return JSON.stringify({title: meta('og:title') || document.title, site: meta('og:site_name') || location.hostname,
+    byline: meta('author'), url: location.href, blocks: blocks.slice(0, 600)});
+})()"""
+
+READER_CSS = """
+:root { --fs: 19px; --bg:#FBF7F4; --fg:#1D1418; --mut:#7A6670; --acc:#E11D2E; --line:rgba(225,29,46,.18); }
+:root[data-theme=sepia] { --bg:#F4ECD8; --fg:#3B2F25; --mut:#7C6A55; }
+:root[data-theme=dark] { --bg:#100C0F; --fg:#EFE6EA; --mut:#9A8590; --line:rgba(225,29,46,.3); }
+html { background: var(--bg); }
+body { margin: 0 auto; max-width: 720px; padding: 56px 28px 120px; color: var(--fg); background: var(--bg);
+       font: var(--fs)/1.7 "Source Serif 4", "Noto Serif", Georgia, serif; }
+:root[data-font=sans] body { font-family: Inter, "Adwaita Sans", system-ui, sans-serif; }
+.site { font: 800 12px/1 Inter, system-ui, sans-serif; letter-spacing: 2px; text-transform: uppercase;
+        color: var(--acc); }
+h1.title { font: 800 2.1em/1.15 Inter, "Adwaita Sans", system-ui, sans-serif; margin: 10px 0 6px; }
+.by { color: var(--mut); font: 14px Inter, system-ui, sans-serif; margin-bottom: 30px; }
+img { max-width: 100%; height: auto; border-radius: 12px; }
+a { color: var(--acc); }
+pre, code { font: .82em "JetBrains Mono", monospace; }
+pre { background: rgba(127,127,127,.12); padding: 14px; border-radius: 12px; overflow-x: auto; }
+blockquote { border-left: 3px solid var(--acc); margin-left: 0; padding-left: 18px; color: var(--mut); }
+[data-k] { transition: background-color .3s ease, box-shadow .3s ease; border-radius: 8px; }
+[data-k].reading { background: rgba(225,29,46,.13); box-shadow: 0 0 0 6px rgba(225,29,46,.13); }
+"""
+VOICE = "en_GB-alba-medium"
+VOICE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alba/medium/" + VOICE
+
+
+def reader_html(art, theme="light", font="serif", size=19):
+    """The reader page for an article from READER_JS (blocks already reduced to safe tags)."""
+    tags = {"P": "p", "H1": "h2", "H2": "h2", "H3": "h3", "H4": "h4", "H5": "h5", "H6": "h6", "UL": "ul", "OL": "ol",
+            "BLOCKQUOTE": "blockquote", "PRE": "pre", "FIGURE": "figure", "TABLE": "table", "HR": "hr"}
+    body = []
+    for i, b in enumerate(art.get("blocks") or []):
+        tag = tags.get(str(b.get("t")), "p")
+        inner = b.get("h") or html.escape(b.get("x") or "")
+        inner = re.sub(r"(?is)<\s*/?\s*(script|style|iframe|object|embed)[^>]*>", "", inner)
+        inner = re.sub(r"(?i)\son\w+\s*=", " data-x=", inner)
+        body.append("<hr>" if tag == "hr" else f"<{tag} data-k='{i}'>{inner}</{tag}>")
+    title = html.escape(art.get("title") or "")
+    site = html.escape(art.get("site") or "")
+    by = html.escape(art.get("byline") or "")
+    words = sum(len((b.get("x") or "").split()) for b in art.get("blocks") or [])
+    mins = max(1, round(words / 230))
+    csp = "default-src 'none'; img-src https: http: data:; style-src 'unsafe-inline'; font-src data:"
+    return (f"<!doctype html><html data-theme='{theme}' data-font='{font}' style='--fs:{int(size)}px'><head>"
+            f"<meta charset=utf-8><meta http-equiv='Content-Security-Policy' content=\"{csp}\">"
+            f"<title>{title}</title><style>{READER_CSS}</style></head><body><div class=site>{site}</div>"
+            f"<h1 class=title>{title}</h1><div class=by>{by + ' · ' if by else ''}{mins} min read</div>"
+            f"{''.join(body)}</body></html>")
+
+
+def speech_chunks(blocks):
+    """[(block index, text)] to read aloud: headings and paragraphs, long ones cut at sentence ends."""
+    out = []
+    for i, b in enumerate(blocks or []):
+        if b.get("t") in ("PRE", "TABLE", "FIGURE", "HR"):
+            continue
+        text = re.sub(r"\s+", " ", b.get("x") or "").strip()
+        while text:
+            if len(text) <= 400:
+                out.append((i, text))
+                break
+            cut = max(text.rfind(". ", 0, 400), text.rfind("? ", 0, 400), text.rfind("! ", 0, 400))
+            cut = cut + 1 if cut > 80 else 400
+            out.append((i, text[:cut].strip()))
+            text = text[cut:].strip()
+    return out
+
+
+class Speaker:
+    """Reads text aloud with Piper (offline neural voice): makes the next chunk while the current one plays."""
+
+    def __init__(self, win):
+        self.win = win
+        self.chunks, self.i = [], 0
+        self.playing = False
+        self.on_chunk = None          # callback(block index or None)
+        self.files = {}
+        self.making = set()
+        self.player = None
+        self.tmp = os.path.join(CACHE_DIR, "voice")
+
+    @staticmethod
+    def piper():
+        return os.environ.get("KURO_PIPER") or GLib.find_program_in_path("piper") or \
+            GLib.find_program_in_path("piper-tts")
+
+    @staticmethod
+    def voice():
+        d = os.path.join(DATA_DIR, "voices")
+        onnx = os.path.join(d, VOICE + ".onnx")
+        return onnx if os.path.exists(onnx) and os.path.exists(onnx + ".json") else None
+
+    def start(self, chunks, at=0):
+        self.stop()
+        self.chunks, self.i, self.playing = chunks, at, True
+        os.makedirs(self.tmp, exist_ok=True)
+        self._make(self.i)
+        self._make(self.i + 1)
+
+    def stop(self):
+        self.playing = False
+        if self.player is not None:
+            self.player.set_state(Gst.State.NULL)
+        for f in self.files.values():
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        self.files.clear()
+        if self.on_chunk:
+            self.on_chunk(None)
+
+    def toggle(self):
+        if self.player is None:
+            return
+        _r, state, _p = self.player.get_state(0)
+        self.player.set_state(Gst.State.PAUSED if state == Gst.State.PLAYING else Gst.State.PLAYING)
+
+    def paused(self):
+        if self.player is None:
+            return False
+        return self.player.get_state(0)[1] == Gst.State.PAUSED
+
+    def _make(self, i):
+        if not self.playing or i >= len(self.chunks) or i in self.files or i in self.making:
+            return
+        self.making.add(i)
+        out = os.path.join(self.tmp, f"chunk-{os.getpid()}-{i}.wav")
+        try:
+            p = Gio.Subprocess.new([self.piper(), "--model", self.voice(), "--output_file", out],
+                                   Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE |
+                                   Gio.SubprocessFlags.STDERR_SILENCE)
+        except (GLib.Error, TypeError) as e:
+            self.making.discard(i)
+            self.win.toast(f"Read aloud failed: {getattr(e, 'message', e)}")
+            self.stop()
+            return
+
+        def done(proc, res):
+            self.making.discard(i)
+            try:
+                proc.communicate_utf8_finish(res)
+            except GLib.Error:
+                pass
+            if not self.playing:
+                return
+            if proc.get_successful() and os.path.exists(out):
+                self.files[i] = out
+                if i == self.i and not self._busy():
+                    self._play()
+            else:
+                self.win.toast("Piper couldn't read that part. Skipping it")
+                if i == self.i:
+                    self.i += 1
+                    self._make(self.i)
+                    self._make(self.i + 1)
+        p.communicate_utf8_async(self.chunks[i][1] + "\n", None, done)
+
+    def _busy(self):
+        return self.player is not None and self.player.get_state(0)[1] in (Gst.State.PLAYING, Gst.State.PAUSED)
+
+    def _play(self):
+        if not self.playing or self.i >= len(self.chunks):
+            self.stop()
+            return
+        f = self.files.get(self.i)
+        if f is None:
+            self._make(self.i)
+            return
+        if self.player is None:
+            if not Gst.is_initialized():
+                Gst.init(None)
+            self.player = Gst.ElementFactory.make("playbin", "kuro-voice")
+            sink = os.environ.get("KURO_BROWSER_AUDIO")
+            if sink:                                   # tests: a silent sink that still keeps real time
+                el = Gst.ElementFactory.make(sink, None)
+                if el.find_property("sync"):
+                    el.set_property("sync", True)
+                self.player.set_property("audio-sink", el)
+            bus = self.player.get_bus()
+            bus.add_signal_watch()
+            bus.connect("message::eos", lambda *_: self._next())
+            bus.connect("message::error", lambda *_: self._next())
+        self.player.set_state(Gst.State.NULL)
+        self.player.set_property("uri", GLib.filename_to_uri(f, None))
+        self.player.set_state(Gst.State.PLAYING)
+        if self.on_chunk:
+            self.on_chunk(self.chunks[self.i][0])
+        self._make(self.i + 1)
+
+    def _next(self):
+        f = self.files.pop(self.i, None)
+        if f:
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        self.i += 1
+        if self.player is not None:
+            self.player.set_state(Gst.State.NULL)
+        if self.i >= len(self.chunks):
+            self.stop()
+            return
+        if self.i in self.files:
+            self._play()
+        else:
+            self._make(self.i)
 
 
 # --------------------------------------------------------------------------------------------- window
 CSS = """
 window.kuro-browser .sidebar-pane { background-color: alpha(@window_bg_color, 0.82); }
 window.kuro-browser.private .sidebar-pane { background-color: alpha(#2a1838, 0.92); }
-.brand { font-family: Bangers, sans-serif; font-size: 15pt; letter-spacing: 1.5px; color: #FF4655; }
+@define-color kuro_accent #E11D2E;
+@define-color kuro_accent_bright #FF4655;
+.brand { font-family: Bangers, sans-serif; font-size: 15pt; letter-spacing: 1.5px; color: @kuro_accent_bright;
+         transition: color 400ms ease; }
 entry.address { border-radius: 999px; padding-left: 12px; min-height: 34px; margin: 2px 6px;
                 transition: min-height 240ms cubic-bezier(.2,.8,.2,1), margin 240ms cubic-bezier(.2,.8,.2,1),
                             box-shadow 280ms ease, outline-color 200ms ease; }
 entry.address:focus-within { min-height: 40px; margin: 0 3px; outline-color: transparent;
-                             box-shadow: 0 0 0 2px alpha(#FF4655, .7), 0 0 18px 2px alpha(#FF4655, .30); }
+                             box-shadow: 0 0 0 2px alpha(@kuro_accent_bright, .7), 0 0 18px 2px alpha(@kuro_accent_bright, .30); }
 list.tabs { background: transparent; }
 list.tabs > row.kuro-tab { border-radius: 10px; margin: 1px 6px; }
-list.tabs > row.kuro-tab:selected { background-color: alpha(#E11D2E, 0.20); }
+list.tabs > row.kuro-tab { transition: background-color 400ms ease; }
+list.tabs > row.kuro-tab:selected { background-color: alpha(@kuro_accent, 0.22); }
 list.tabs > row.kuro-tab:hover:not(:selected) { background-color: alpha(currentColor, 0.06); }
 row.kuro-tab button.tab-close { opacity: 0; min-height: 22px; min-width: 22px; padding: 0; }
 row.kuro-tab:hover button.tab-close, row.kuro-tab:selected button.tab-close { opacity: 0.7; }
 .section { font-size: 8.5pt; font-weight: 800; letter-spacing: 1.5px; opacity: 0.55; margin: 8px 14px 2px; }
 button.space { border-radius: 10px; min-width: 36px; font-size: 14pt; padding: 2px; }
-button.space:checked { background-color: alpha(#E11D2E, 0.25); }
+button.space { transition: background-color 400ms ease; }
+button.space:checked { background-color: alpha(@kuro_accent, 0.28); }
 .focus-chip { background-color: #E11D2E; color: white; border-radius: 999px; padding: 2px 10px;
               font-weight: 800; font-size: 8.5pt; }
 .kuro-bar { background-color: @headerbar_bg_color; }
@@ -1182,31 +2340,71 @@ image.lock.lock-shake { animation: lock-shake 520ms ease-in-out; }
                         80% { -gtk-icon-transform: translateX(2px) rotate(4deg); } }
 button.shield { padding-left: 8px; padding-right: 8px; }
 button.shield .shield-count { font-size: 8pt; font-weight: 800; font-feature-settings: "tnum"; color: white;
-                              background-color: #E11D2E; border-radius: 999px; padding: 0 6px; min-width: 8px; }
+                              background-color: @kuro_accent; border-radius: 999px; padding: 0 6px; min-width: 8px; }
 button.shield.shield-ping { animation: shield-ping 650ms ease-out; }
-@keyframes shield-ping { from { box-shadow: 0 0 0 0 alpha(#FF4655, .65); }
-                         to { box-shadow: 0 0 0 10px alpha(#FF4655, 0); } }
+@keyframes shield-ping { from { box-shadow: 0 0 0 0 alpha(@kuro_accent_bright, .65); }
+                         to { box-shadow: 0 0 0 10px alpha(@kuro_accent_bright, 0); } }
 menubutton.kuro-hub > button { padding: 0 9px; }
-label.kuro-k { font-family: Bangers, Impact, sans-serif; font-size: 17pt; color: #FF4655; }
+label.kuro-k { font-family: Bangers, Impact, sans-serif; font-size: 17pt; color: @kuro_accent_bright; }
 menubutton.kuro-hub > button:checked label.kuro-k { color: white; }
-menubutton.kuro-hub > button:checked { background-color: #E11D2E; }
+menubutton.kuro-hub > button:checked { background-color: @kuro_accent; }
 popover.kuro-hub-pop > contents { padding: 16px; border-radius: 18px; }
 .hub-item { animation: hub-in 320ms cubic-bezier(.2,.8,.2,1) backwards; }
 .hub-d1 { animation-delay: 40ms; } .hub-d2 { animation-delay: 80ms; } .hub-d3 { animation-delay: 120ms; }
 .hub-d4 { animation-delay: 160ms; } .hub-d5 { animation-delay: 200ms; }
 @keyframes hub-in { from { opacity: 0; margin-top: 10px; } to { opacity: 1; margin-top: 0; } }
-.hub-title { font-family: Bangers, Impact, sans-serif; font-size: 20pt; letter-spacing: 2px; color: #FF4655; }
+.hub-title { font-family: Bangers, Impact, sans-serif; font-size: 20pt; letter-spacing: 2px; color: @kuro_accent_bright; }
 .hub-head { font-size: 8.5pt; font-weight: 800; letter-spacing: 1.5px; opacity: .6; }
 .hub-class { padding: 6px 10px; border-radius: 12px; background-color: alpha(currentColor, .05); }
-.hub-class.now { background-color: alpha(#E11D2E, .16); }
+.hub-class.now { background-color: alpha(@kuro_accent, .16); }
 .hub-class.past { opacity: .5; }
 .hub-chip { padding: 4px 10px; border-radius: 999px; background-color: alpha(currentColor, .07); font-weight: 650; }
 button.hub-app { border-radius: 14px; padding: 8px 2px; min-width: 76px; }
-button.hub-app:hover { background-color: alpha(#E11D2E, .14); }
+button.hub-app:hover { background-color: alpha(@kuro_accent, .14); }
 button.hub-app label { font-size: 8.5pt; }
-.split-right { border-left: 4px solid alpha(#E11D2E, 0.35); }
+.split-right { border-left: 4px solid alpha(@kuro_accent, 0.35); }
 .pip-bar { padding: 4px; background: linear-gradient(alpha(black, 0.55), transparent); }
 popover.suggest listview, popover.suggest list { background: transparent; }
+list.tabs > row.kuro-tab.in-folder { margin-left: 24px; }
+row.kuro-tab.asleep label { opacity: .55; }
+row.kuro-tab.asleep image { opacity: .45; }
+row.kuro-folder { border-radius: 10px; margin: 2px 6px 0; transition: background-color 200ms ease; }
+row.kuro-folder:hover { background-color: alpha(currentColor, .06); }
+row.kuro-folder.drop-here { background-color: alpha(@kuro_accent, .22); }
+image.chevron { transition: -gtk-icon-transform 220ms cubic-bezier(.2,.8,.2,1); -gtk-icon-size: 12px; }
+image.chevron.open { -gtk-icon-transform: rotate(90deg); }
+popover.tab-preview > contents { padding: 8px; border-radius: 16px; }
+picture.preview-pic { border-radius: 10px; }
+button.ram { padding: 2px 8px; border-radius: 999px; }
+button.ram.ram-warn label { color: #E5A50A; }
+button.ram.ram-high label { color: #FF4655; font-weight: 800; }
+dialog.kuro-palette sheet, dialog.kuro-palette floating-sheet { border-radius: 22px; }
+entry.palette-entry, searchentry.palette-entry { min-height: 44px; font-size: 13pt; border-radius: 14px; }
+list.palette-list { background: transparent; }
+list.palette-list > row { border-radius: 12px; margin: 1px 0; }
+list.palette-list > row:selected { background-color: alpha(@kuro_accent, .22); }
+.palette-kind { font-size: 8pt; font-weight: 800; letter-spacing: 1px; padding: 2px 8px; border-radius: 999px;
+                background-color: alpha(currentColor, .08); }
+.palette-kind.kind-tab { color: #FF4655; } .palette-kind.kind-app { color: #8B5CF6; }
+.palette-kind.kind-action { color: #3B82F6; } .palette-kind.kind-history { color: #22C55E; }
+row.palette-row { animation: hub-in 240ms cubic-bezier(.2,.8,.2,1) backwards; }
+row.pal-d1 { animation-delay: 20ms; } row.pal-d2 { animation-delay: 40ms; } row.pal-d3 { animation-delay: 60ms; }
+row.pal-d4 { animation-delay: 80ms; } row.pal-d5 { animation-delay: 100ms; } row.pal-d6 { animation-delay: 120ms; }
+row.pal-d7 { animation-delay: 140ms; }
+.peek-scrim { background-color: alpha(black, .35); }
+.peek-card { border-radius: 20px; background-color: @window_bg_color;
+             box-shadow: 0 18px 60px alpha(black, .45), 0 0 0 1px alpha(@kuro_accent_bright, .35); }
+.peek-head { padding: 6px 8px 6px 14px; }
+.pane-active { box-shadow: inset 0 0 0 2px alpha(@kuro_accent_bright, .75); }
+.reader-panel { background-color: @window_bg_color; }
+.reader-bar { padding: 4px 6px; border-bottom: 1px solid alpha(currentColor, .08); }
+button.reader-play { color: @kuro_accent_bright; }
+textview.card-back { border-radius: 12px; }
+scrolledwindow.card-back-scroll { border-radius: 12px; border: 1px solid alpha(currentColor, .12); }
+button.moon:checked, button.zap:checked { background-color: alpha(@kuro_accent, .3); color: @kuro_accent_bright; }
+button.moon.moon-spin image { animation: moon-spin 560ms cubic-bezier(.2,.9,.3,1.3); }
+@keyframes moon-spin { from { -gtk-icon-transform: rotate(-200deg) scale(.4); } to { -gtk-icon-transform: none; } }
+button.swatch.chosen { box-shadow: 0 0 0 2px @kuro_accent_bright; }
 """
 
 
@@ -1215,10 +2413,16 @@ class BrowserWindow(Adw.ApplicationWindow):
         super().__init__(application=app, default_width=1400, default_height=900, title="Kuro Browser")
         self.app = app
         self.add_css_class("kuro-browser")
-        self.left = self.right = self.cur = None
+        self.left = self.cur = None
+        self.extra = []          # pages beside the main one (split / grid, up to 3)
         self.space = app.spaces[0]
         self.closed = []
         self.ready = False   # Space buttons do nothing until the saved tabs are back
+        self.accent = (0.88, 0.11, 0.18)
+        self.nav_dir = 0
+        self.accent_css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.accent_css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
         self.look = BarLook(self)
         self.title_tab = None       # the tab the title last showed (ink slash on change)
         self.lock_key = None
@@ -1231,6 +2435,7 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.address = Gtk.Entry(css_classes=["address"], placeholder_text="Search or address",
                                  primary_icon_name="system-search-symbolic", margin_start=2, margin_end=2)
         self.address.connect("activate", self._go)
+        self.address.connect("icon-press", lambda _e, pos: pos == Gtk.EntryIconPosition.SECONDARY and self.key_menu())
         self.address.connect("changed", self._suggest)
         ctl = Gtk.EventControllerKey()
         ctl.connect("key-pressed", self._address_key)
@@ -1249,8 +2454,11 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.tab_list = Gtk.ListBox(css_classes=["tabs"])
         for lb in (self.pinned_list, self.tab_list):
             lb.connect("row-selected", self._row_selected)
+        self.tab_list.connect("row-activated", self._row_activated)
+        loose = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)    # dropped below the tabs: no folder
+        loose.connect("drop", lambda _t, val, *_: self.drop_tab(val, folder=None))
         self.pinned_label = Gtk.Label(label="PINNED", xalign=0, css_classes=["section"])
-        new_btn = Gtk.Button(css_classes=["flat"], margin_start=6, margin_end=6)
+        new_btn = self.new_btn = Gtk.Button(css_classes=["flat"], margin_start=6, margin_end=6)
         nb = Gtk.Box(spacing=8, margin_start=2)
         nb.append(Gtk.Image(icon_name="list-add-symbolic"))
         nb.append(Gtk.Label(label="New tab", xalign=0))
@@ -1262,6 +2470,9 @@ class BrowserWindow(Adw.ApplicationWindow):
         tabs_box.append(Gtk.Label(label="TABS", xalign=0, css_classes=["section"]))
         tabs_box.append(new_btn)
         tabs_box.append(self.tab_list)
+        tail = Gtk.Box(vexpand=True)            # empty space under the tabs takes drops too
+        tail.add_controller(loose)
+        tabs_box.append(tail)
         scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER, child=tabs_box)
 
         self.spaces_box = Gtk.Box(spacing=4, margin_start=8, margin_end=6, margin_top=6, margin_bottom=8)
@@ -1277,6 +2488,13 @@ class BrowserWindow(Adw.ApplicationWindow):
             self.spaces_box.append(b)
             self.space_btns[sp.id] = b
         self.spaces_box.append(Gtk.Box(hexpand=True))
+        self.ram_lbl = Gtk.Label(css_classes=["caption"])
+        rb = Gtk.Box(spacing=4)
+        rb.append(Gtk.Image(icon_name="memory-symbolic", pixel_size=14))
+        rb.append(self.ram_lbl)
+        self.ram_btn = Gtk.Button(child=rb, css_classes=["flat", "ram"])
+        self.ram_btn.connect("clicked", lambda *_: self.sleep_now())
+        self.spaces_box.append(self.ram_btn)
         self.spaces_box.append(self._menu_button())
 
         side_head = Adw.HeaderBar(show_end_title_buttons=False, show_start_title_buttons=False)
@@ -1300,8 +2518,8 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.back_btn = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Back (Alt+←)")
         self.fwd_btn = Gtk.Button(icon_name="go-next-symbolic", tooltip_text="Forward (Alt+→)")
         self.reload_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Reload (Ctrl+R)")
-        self.back_btn.connect("clicked", lambda *_: self.cur and self.cur.view.go_back())
-        self.fwd_btn.connect("clicked", lambda *_: self.cur and self.cur.view.go_forward())
+        self.back_btn.connect("clicked", lambda *_: self.go(-1))
+        self.fwd_btn.connect("clicked", lambda *_: self.go(1))
         self.reload_btn.connect("clicked", lambda *_: self.reload())
         self.hub_btn = self._hub_button()
         for w in (self.hub_btn, self.sidebar_btn, self.back_btn, self.fwd_btn, self.reload_btn):
@@ -1325,18 +2543,27 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.focus_count = Gtk.Label(css_classes=["focus-count"], visible=False, valign=Gtk.Align.CENTER,
                                      tooltip_text="Focus block running: only your focus sites open")
         self.split_btn = Gtk.ToggleButton(icon_name="view-dual-symbolic", tooltip_text="Split view (Ctrl+Shift+S)")
-        self.split_btn.connect("toggled", lambda b: self.set_split(b.get_active()))
+        self.split_btn.connect("toggled", lambda b: getattr(self, "_split_guard", False) or self.set_split(b.get_active()))
         self.pip_btn = Gtk.Button(icon_name="view-paged-symbolic",
                                   tooltip_text="Picture-in-picture: pop the video out (Ctrl+Shift+P)")
         self.pip_btn.connect("clicked", lambda *_: self.pip())
-        for w in (self.shield_btn, self.split_btn, self.pip_btn, self.focus_count):
+        self.reader_btn = Gtk.Button(icon_name="x-office-document-symbolic", tooltip_text="Reader mode (F9)")
+        self.reader_btn.connect("clicked", lambda *_: self.reader())
+        self.moon_btn = Gtk.ToggleButton(icon_name="weather-clear-night-symbolic", css_classes=["moon"],
+                                         tooltip_text="Dark mode for this site")
+        self.moon_btn.connect("toggled", self._moon_toggled)
+        self.zap_btn = Gtk.ToggleButton(icon_name="edit-cut-symbolic", css_classes=["zap"],
+                                        tooltip_text="Zap: click things on the page to hide them for good (Esc to stop)")
+        self.zap_btn.connect("toggled", lambda *_: self.zap())
+        for w in (self.shield_btn, self.split_btn, self.pip_btn, self.reader_btn, self.zap_btn, self.moon_btn,
+                  self.focus_count):
             head.pack_end(w)
         self.bar = BarBackdrop(self.look, head, tinted=True)
 
         self.ember = EmberLine()
         # Every tab's view lives in this box for its whole life and is only shown / hidden: a WebKit view
         # that was taken out of the window crashes the web process when it loads again (found by the selftest).
-        self.deck = Gtk.Box(homogeneous=True, hexpand=True, vexpand=True)
+        self.deck = GridDeck(self)
         self.find_entry = Gtk.SearchEntry(placeholder_text="Find in page", width_chars=30)
         self.find_entry.connect("search-changed", lambda e: self._find(e.get_text()))
         self.find_entry.connect("activate", lambda *_: self.cur and self.cur.view.get_find_controller().search_next())
@@ -1344,7 +2571,7 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.findbar = Gtk.SearchBar(child=self.find_entry, show_close_button=True)
         self.findbar.connect_entry(self.find_entry)
         self.findbar.connect("notify::search-mode-enabled", self._find_mode)
-        over = Gtk.Overlay(child=self.deck)
+        over = self.over = Gtk.Overlay(child=self.deck)
         over.add_overlay(self.ember)
         cbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         cbox.append(self.findbar)
@@ -1362,12 +2589,22 @@ class BrowserWindow(Adw.ApplicationWindow):
                                                max_sidebar_width=300, sidebar_width_fraction=0.2)
         self.sidebar_btn.bind_property("active", self.split_view, "show-sidebar",
                                        GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
-        self.set_content(self.split_view)
+        self.wipe = SpaceWipe()
+        wrap = Gtk.Overlay(child=self.split_view)
+        wrap.add_overlay(self.wipe)
+        self.set_content(wrap)
         self.connect("notify::fullscreened", self._fullscreen)
         self.connect("close-request", lambda *_: app.save_session(now=True) or False)
         self._actions()
         app.link.connect("focus-changed", lambda *_: self.on_focus_changed())
         self.look.load()
+        self.peek_parts = None
+        self.pal = None
+        self.reader_parts = None
+        self.speaker = Speaker(self)
+        self.media = MediaBridge(self)
+        self._timers = [GLib.timeout_add_seconds(60, self.sleep_check), GLib.timeout_add_seconds(5, self.update_ram)]
+        self.connect("map", lambda *_: self.update_ram())
 
     # ---------------------------------------------------------------- actions & keys
     def _actions(self):
@@ -1379,8 +2616,8 @@ class BrowserWindow(Adw.ApplicationWindow):
             "reload": (self.reload, ["<Control>r", "F5"]),
             "hard-reload": (lambda: self.cur and self.cur.view.reload_bypass_cache(), ["<Control><Shift>r",
                                                                                       "<Shift>F5"]),
-            "back": (lambda: self.cur and self.cur.view.go_back(), ["<Alt>Left"]),
-            "forward": (lambda: self.cur and self.cur.view.go_forward(), ["<Alt>Right"]),
+            "back": (lambda: self.go(-1), ["<Alt>Left"]),
+            "forward": (lambda: self.go(1), ["<Alt>Right"]),
             "next-tab": (lambda: self.cycle(1), ["<Control>Tab", "<Control>Page_Down"]),
             "prev-tab": (lambda: self.cycle(-1), ["<Control><Shift>Tab", "<Control>Page_Up",
                                                   "<Control><Shift>ISO_Left_Tab"]),
@@ -1399,6 +2636,25 @@ class BrowserWindow(Adw.ApplicationWindow):
             "downloads": (lambda: Gtk.FileLauncher.new(Gio.File.new_for_path(self.app.downloads_dir()))
                           .launch(self, None, None), []),
             "pin": (lambda: self.cur and self.toggle_pin(self.cur), ["<Control><Shift>d"]),
+            "palette": (self.palette, ["<Control>k", "<Control><Shift>a"]),
+            "mute": (lambda: self.cur and self.cur.view.set_is_muted(not self.cur.view.get_is_muted()),
+                     ["<Control>m"]),
+            "sleep-now": (self.sleep_now, []),
+            "make-card": (self.make_card, ["<Control><Shift>c"]),
+            "reader": (self.reader, ["<Control><Alt>r", "F9"]),
+            "peek-link": (lambda: getattr(self, "_menu_link", None) and self.peek(self._menu_link, self.space), []),
+            "phone-link": (lambda: self.send_to_phone(getattr(self, "_menu_link", None)), []),
+            "send-to-phone": (lambda: self.cur and self.send_to_phone(self.cur.uri()), []),
+            "space-look": (self.space_look_dialog, []),
+            "fill-login": (self.key_menu, []),
+            "grid-3": (lambda: self.set_grid(3), ["<Control><Shift>3"]),
+            "grid-4": (lambda: self.set_grid(4), ["<Control><Shift>4"]),
+            "update-lists": (lambda: self.app.lists_check(force=True) or self.toast("Fetching the blocking lists…"),
+                             []),
+            "boost": (self.boost_dialog, []),
+            "zap": (lambda: self.zap_btn.set_active(not self.zap_btn.get_active()), ["<Control><Shift>x"]),
+            "dark-site": (lambda: self.moon_btn.get_visible() and self.moon_btn.set_active(
+                not self.moon_btn.get_active()), ["<Control><Shift>n"]),
         }
         sc = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         for name, (cb, keys) in acts.items():
@@ -1408,13 +2664,18 @@ class BrowserWindow(Adw.ApplicationWindow):
             for k in keys:
                 sc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(k),
                                                  Gtk.NamedAction.new("win." + name)))
+        for key, cb in (("Escape", self.close_peek), ("<Control>Return", self.keep_peek)):
+            sc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(key), Gtk.CallbackAction.new(
+                lambda *_a, cb=cb: bool(self.peek_parts) and (cb() or True))))
+        sc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"), Gtk.CallbackAction.new(
+            lambda *_a: bool(self.reader_parts) and self.close_reader())))
         for i in range(1, 10):
             sc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(f"<Control>{i}"),
                                              Gtk.CallbackAction.new(lambda *_a, i=i: self.nth_tab(i) or True)))
             sc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(f"<Alt>{i}"),
                                              Gtk.CallbackAction.new(lambda *_a, i=i: self.nth_space(i) or True)))
         self.add_controller(sc)
-        for key in ("bar_wallpaper", "bar_tint", "bar_autohide"):
+        for key in ("bar_wallpaper", "bar_tint", "bar_autohide", "transitions"):
             a = Gio.SimpleAction.new_stateful(key.replace("_", "-"), None,
                                               GLib.Variant.new_boolean(self.app.conf[key]))
             a.connect("change-state", self._bar_option, key)
@@ -1432,7 +2693,11 @@ class BrowserWindow(Adw.ApplicationWindow):
 
     def _menu_button(self):
         menu = Gio.Menu()
+        menu.append("Command palette  (Ctrl+K)", "win.palette")
         menu.append("Pin / unpin tab", "win.pin")
+        menu.append("Put background tabs to sleep", "win.sleep-now")
+        menu.append("This Space's colour and picture…", "win.space-look")
+        menu.append("Boost this site…", "win.boost")
         menu.append("Focus sites…", "win.focus-sites")
         menu.append("Open downloads", "win.downloads")
         menu.append("Clear the Private space", "win.clear-private")
@@ -1440,6 +2705,7 @@ class BrowserWindow(Adw.ApplicationWindow):
         bar.append("Wallpaper behind the bar", "win.bar-wallpaper")
         bar.append("Site colours", "win.bar-tint")
         bar.append("Hide while scrolling down", "win.bar-autohide")
+        bar.append("Page transitions", "win.transitions")
         menu.append_submenu("Top bar", bar)
         return Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, css_classes=["flat"],
                               direction=Gtk.ArrowType.UP, tooltip_text="Menu")
@@ -1561,8 +2827,10 @@ class BrowserWindow(Adw.ApplicationWindow):
         tab = Tab(self, space, url=url, title=title, pinned=pinned, view=view)
         idx = space.tabs.index(after) + 1 if after in space.tabs else len(space.tabs)
         space.tabs.insert(idx, tab)
+        if after is not None and after in space.tabs:
+            tab.folder = after.folder
         if space is self.space:
-            self._insert_row(tab)
+            self.rebuild_rows()
         if select:
             if space is not self.space:
                 self.space_btns[space.id].set_active(True)
@@ -1570,17 +2838,1249 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.app.save_session()
         return tab
 
-    def _insert_row(self, tab):
-        lb = self.pinned_list if tab.pinned else self.tab_list
-        same = [t for t in self.space.tabs if t.pinned == tab.pinned]
-        lb.insert(tab.row, same.index(tab))
-        self.pinned_label.set_visible(any(t.pinned for t in self.space.tabs))
+    def rebuild_rows(self):
+        """Lay out the sidebar for the current Space: pinned tabs, then folders (with their tabs when open),
+        then loose tabs."""
+        sp = self.space
+        for lb in (self.pinned_list, self.tab_list):
+            while (r := lb.get_row_at_index(0)) is not None:
+                lb.remove(r)
+        ids = {f["id"] for f in sp.folders}
+        for t in sp.tabs:
+            if t.folder not in ids:
+                t.folder = None
+        for t in sp.tabs:
+            if t.pinned:
+                t.row.remove_css_class("in-folder")
+                self.pinned_list.append(t.row)
+        for f in sp.folders:
+            fr = FolderRow(self, sp, f)
+            self.tab_list.append(fr)
+            for t in sp.tabs:
+                if not t.pinned and t.folder == f["id"]:
+                    t.row.add_css_class("in-folder")
+                    if f.get("open", True) or t is self.cur:
+                        self.tab_list.append(t.row)
+        for t in sp.tabs:
+            if not t.pinned and t.folder is None:
+                t.row.remove_css_class("in-folder")
+                self.tab_list.append(t.row)
+        self.pinned_label.set_visible(any(t.pinned for t in sp.tabs))
+        row = self.cur.row if self.cur and self.cur.space is sp else None
+        for lb in (self.pinned_list, self.tab_list):
+            if row is not None and row.get_parent() is lb:
+                lb.select_row(row)
+
+    # ---------------------------------------------------------------- folders
+    def _row_activated(self, _lb, row):
+        if isinstance(row, FolderRow):
+            row.folder["open"] = not row.folder.get("open", True)
+            self.rebuild_rows()
+            self.app.save_session()
+
+    def new_folder(self, space, name, color=None, tabs=()):
+        used = {f.get("color") for f in space.folders}
+        color = color or next((c for c in FOLDER_COLOURS if c not in used), FOLDER_COLOURS[len(space.folders) % 6])
+        f = {"id": f"f{int(time.time() * 1000) % 10**10}{len(space.folders)}", "name": name[:40] or "Folder",
+             "color": color, "open": True}
+        space.folders.append(f)
+        for t in tabs:
+            t.folder = f["id"]
+        if space is self.space:
+            self.rebuild_rows()
+        self.app.save_session()
+        return f
+
+    def ask_folder_name(self, title, initial, done):
+        dlg = Adw.AlertDialog(heading=title)
+        entry = Gtk.Entry(text=initial, activates_default=True)
+        dlg.set_extra_child(entry)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("ok", "OK")
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("ok")
+        dlg.connect("response", lambda _d, r: r == "ok" and entry.get_text().strip() and done(entry.get_text().strip()))
+        dlg.present(self)
+
+    def lectern_modules(self):
+        """[(code, title, colour)] from Lectern's modules (read only)."""
+        path = os.path.join(GLib.get_user_config_dir(), "Lectern", "data", "modules.json")
+        try:
+            with open(path) as f:
+                mods = json.load(f)
+        except (OSError, ValueError):
+            return []
+        out = []
+        for m in mods if isinstance(mods, list) else []:
+            if isinstance(m, dict) and m.get("code"):
+                col = m.get("color") if re.match(r"^#[0-9a-fA-F]{6}$", str(m.get("color", ""))) else None
+                out.append((str(m["code"]).upper(), str(m.get("title", "")), col))
+        return out
+
+    def popover_menu(self, parent, x, y, items):
+        """A small menu at (x, y) in PARENT. ITEMS: (label, callback) or (label, [sub items]) or None (line)."""
+        pop = Gtk.Popover(has_arrow=False)
+        stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT, vhomogeneous=False,
+                          interpolate_size=True)
+
+        def page(entries, name, back=None):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            if back:
+                b = Gtk.Button(css_classes=["flat"])
+                bb = Gtk.Box(spacing=6)
+                bb.append(Gtk.Image(icon_name="go-previous-symbolic"))
+                bb.append(Gtk.Label(label=name, xalign=0, css_classes=["heading"]))
+                b.set_child(bb)
+                b.connect("clicked", lambda *_: stack.set_visible_child_name(back))
+                box.append(b)
+            for i, it in enumerate(entries):
+                if it is None:
+                    box.append(Gtk.Separator(margin_top=3, margin_bottom=3))
+                    continue
+                label, what = it
+                b = Gtk.Button(css_classes=["flat"])
+                row = Gtk.Box(spacing=6)
+                row.append(Gtk.Label(label=label, xalign=0, hexpand=True, use_markup=label.startswith("<")))
+                if isinstance(what, list):
+                    row.append(Gtk.Image(icon_name="go-next-symbolic"))
+                    sub = f"{name}/{i}"
+                    page(what, sub, back=name)
+                    b.connect("clicked", lambda _b, sub=sub: stack.set_visible_child_name(sub))
+                else:
+                    b.connect("clicked", lambda _b, cb=what: (pop.popdown(), cb()))
+                b.set_child(row)
+                box.append(b)
+            stack.add_named(box, name)
+        page(items, "main")
+        stack.set_visible_child_name("main")
+        pop.set_child(stack)
+        pop.set_parent(parent)
+        r = Gdk.Rectangle()
+        r.x, r.y, r.width, r.height = int(x), int(y), 1, 1
+        pop.set_pointing_to(r)
+        pop.connect("closed", lambda p: GLib.idle_add(p.unparent))
+        pop.popup()
+        return pop
+
+    def folder_items(self, tab):
+        sp = tab.space
+        items = [(f"<span foreground='{f['color']}'>●</span>  {GLib.markup_escape_text(f['name'])}",
+                  lambda f=f: self.set_folder(tab, f["id"])) for f in sp.folders if f["id"] != tab.folder]
+        items.append(("New folder…", lambda: self.ask_folder_name(
+            "New folder", "", lambda name: self.new_folder(sp, name, tabs=[tab]))))
+        mods = self.lectern_modules()
+        if mods:
+            items.append(("From a Lectern module", [
+                (f"<span foreground='{c or '#E11D2E'}'>●</span>  {GLib.markup_escape_text(code)}",
+                 lambda code=code, c=c: self.set_folder(tab, self._module_folder(sp, code, c)))
+                for code, _title, c in mods]))
+        if tab.folder:
+            items.append(("Take out of the folder", lambda: self.set_folder(tab, None)))
+        return items
+
+    def _module_folder(self, sp, code, color):
+        f = next((f for f in sp.folders if f.get("name", "").upper() == code), None)
+        return (f or self.new_folder(sp, code, color))["id"]
+
+    def set_folder(self, tab, fid):
+        tab.folder = fid
+        sp = tab.space
+        if fid is not None:      # keep a folder's tabs together, in folder order
+            sp.tabs.remove(tab)
+            last = max((i for i, t in enumerate(sp.tabs) if t.folder == fid), default=None)
+            sp.tabs.insert(last + 1 if last is not None else len(sp.tabs), tab)
+        if sp is self.space:
+            self.rebuild_rows()
+            self.show_tabs()
+        self.app.save_session()
+
+    def folder_menu(self, space, folder, row, x, y):
+        def rename():
+            self.ask_folder_name("Rename folder", folder["name"],
+                                 lambda name: (folder.update(name=name[:40]), self.rebuild_rows(),
+                                               self.app.save_session()))
+
+        def colour(c):
+            folder["color"] = c
+            self.rebuild_rows()
+            self.app.save_session()
+
+        def remove():
+            for t in space.tabs:
+                if t.folder == folder["id"]:
+                    t.folder = None
+            space.folders.remove(folder)
+            self.rebuild_rows()
+            self.app.save_session()
+
+        def close_all():
+            for t in [t for t in space.tabs if t.folder == folder["id"]]:
+                self.close_tab(t)
+            remove()
+        self.popover_menu(row, x, y, [
+            ("Rename…", rename),
+            ("Colour", [(f"<span foreground='{c}'>●●●</span>", lambda c=c: colour(c)) for c in FOLDER_COLOURS]),
+            ("New tab in this folder", lambda: self.set_folder(self.new_tab(space=space), folder["id"])),
+            None,
+            ("Remove the folder (keep its tabs)", remove),
+            ("Close all its tabs", close_all)])
+
+    def tab_by_key(self, key):
+        if not isinstance(key, str) or not key.startswith("kuro-tab:"):
+            return None
+        return next((t for sp in self.app.spaces for t in sp.tabs if f"kuro-tab:{id(t)}" == key), None)
+
+    def drop_tab(self, key, folder=None, before=None, after=False):
+        """A tab dragged in the sidebar: onto a folder (goes in) or onto another tab (moves next to it)."""
+        tab = self.tab_by_key(key)
+        if tab is None or tab is before or tab.space is not self.space:
+            return False
+        sp = tab.space
+        if before is not None:
+            sp.tabs.remove(tab)
+            i = sp.tabs.index(before) + (1 if after else 0)
+            sp.tabs.insert(i, tab)
+            tab.folder, tab.pinned = before.folder, before.pinned
+        else:
+            tab.pinned = False
+            self.set_folder(tab, folder)
+            return True
+        self.rebuild_rows()
+        self.show_tabs()
+        self.app.save_session()
+        return True
+
+    # ---------------------------------------------------------------- command palette
+    PALETTE_ACTIONS = [
+        ("New tab", "new-tab", "Ctrl+T", "tab-new-symbolic"),
+        ("Close tab", "close-tab", "Ctrl+W", "window-close-symbolic"),
+        ("Reopen closed tab", "reopen", "Ctrl+Shift+T", "edit-undo-symbolic"),
+        ("Split view on / off", "split", "Ctrl+Shift+S", "view-dual-symbolic"),
+        ("Three pages at once", "grid-3", "Ctrl+Shift+3", "view-grid-symbolic"),
+        ("Four pages at once", "grid-4", "Ctrl+Shift+4", "view-grid-symbolic"),
+        ("Update the blocking lists now", "update-lists", "", "security-high-symbolic"),
+        ("Fill a saved sign-in", "fill-login", "", "dialog-password-symbolic"),
+        ("Picture-in-picture", "pip", "Ctrl+Shift+P", "view-paged-symbolic"),
+        ("Pin / unpin tab", "pin", "Ctrl+Shift+D", "view-pin-symbolic"),
+        ("Find in page", "find", "Ctrl+F", "edit-find-symbolic"),
+        ("Reload", "reload", "Ctrl+R", "view-refresh-symbolic"),
+        ("Mute / unmute tab", "mute", "Ctrl+M", "audio-volume-muted-symbolic"),
+        ("Reader mode", "reader", "F9", "x-office-document-symbolic"),
+        ("Make a Lectern flashcard from the selection", "make-card", "Ctrl+Shift+C", "starred-symbolic"),
+        ("Send this tab to iPhone", "send-to-phone", "", "phone-symbolic"),
+        ("Dark mode for this site", "dark-site", "Ctrl+Shift+N", "weather-clear-night-symbolic"),
+        ("Zap things on this page", "zap", "Ctrl+Shift+X", "edit-cut-symbolic"),
+        ("Boost this site (zapped things, your CSS)…", "boost", "", "applications-graphics-symbolic"),
+        ("This Space's colour and picture…", "space-look", "", "preferences-desktop-appearance-symbolic"),
+        ("Put background tabs to sleep", "sleep-now", "", "weather-clear-night-symbolic"),
+        ("Show / hide sidebar", "sidebar", "Ctrl+Shift+B", "sidebar-show-symbolic"),
+        ("Focus sites…", "focus-sites", "", "security-high-symbolic"),
+        ("Open downloads", "downloads", "", "folder-download-symbolic"),
+        ("Clear the Private space", "clear-private", "", "user-trash-symbolic"),
+        ("Web inspector", "inspector", "F12", "applications-engineering-symbolic"),
+    ]
+
+    @staticmethod
+    def _score(q, text):
+        return fuzzy_score(q, text)
+
+    def palette(self):
+        if getattr(self, "pal", None) is not None:
+            return
+        dlg = self.pal = Adw.Dialog(content_width=640, content_height=470, css_classes=["kuro-palette"])
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        entry = self.pal_entry = Gtk.SearchEntry(placeholder_text="Tabs, history, actions, Kuro apps…",
+                                                 css_classes=["palette-entry"], margin_start=14, margin_end=14,
+                                                 margin_top=14, margin_bottom=8)
+        lst = self.pal_list = Gtk.ListBox(css_classes=["palette-list"], selection_mode=Gtk.SelectionMode.BROWSE)
+        lst.connect("row-activated", lambda _l, r: self._pal_run(r))
+        box.append(entry)
+        box.append(Gtk.ScrolledWindow(child=lst, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                      margin_start=8, margin_end=8, margin_bottom=8))
+        dlg.set_child(box)
+        entry.connect("search-changed", lambda *_: self._pal_fill(entry.get_text()))
+        entry.connect("activate", lambda *_: lst.get_selected_row() and self._pal_run(lst.get_selected_row()))
+        entry.connect("stop-search", lambda *_: dlg.close())
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._pal_key)
+        entry.add_controller(keys)
+        dlg.connect("closed", lambda *_: setattr(self, "pal", None))
+        self._pal_fill("")
+        dlg.present(self)
+        entry.grab_focus()
+
+    def _pal_key(self, _c, key, _code, _state):
+        if key not in (Gdk.KEY_Down, Gdk.KEY_Up):
+            return False
+        lst = self.pal_list
+        row = lst.get_selected_row()
+        i = (row.get_index() if row else -1) + (1 if key == Gdk.KEY_Down else -1)
+        nxt = lst.get_row_at_index(max(0, i))
+        if nxt is not None:
+            lst.select_row(nxt)
+            nxt.grab_focus()
+            self.pal_entry.grab_focus_without_selecting()
+        return True
+
+    def palette_items(self, q):
+        """[(score, kind, title, subtitle, icon, run)] for the command palette."""
+        items = []
+        for title, act, keys, icon in self.PALETTE_ACTIONS:
+            items.append(("Action", title, keys, icon, lambda a=act: self.activate_action("win." + a, None)))
+        for sp in self.app.spaces:
+            for t in sp.tabs:
+                sub = f"{sp.icon} {sp.name}  ·  {host_of(t.uri()) or t.uri()}" + ("  ·  💤" if t.asleep else "")
+                items.append(("Tab", t.title(), sub, "view-paged-symbolic", lambda t=t: self.select(t)))
+        for ai in self.hub_apps():
+            items.append(("App", ai.get_display_name(), ai.get_description() or "", "application-x-executable",
+                          lambda ai=ai: self._launch(ai)))
+        for sp in self.app.spaces:
+            if sp is not self.space:
+                items.append(("Space", f"Go to {sp.name}", sp.icon, "view-grid-symbolic",
+                              lambda sp=sp: self.space_btns[sp.id].set_active(True)))
+        out = []
+        for kind, title, sub, icon, run in items:
+            sc = max(fuzzy_score(q, title), fuzzy_score(q, sub) * 0.6) if q else 1.0
+            if sc > 0:
+                bonus = {"Tab": 0.3, "Action": 0.2, "App": 0.1}.get(kind, 0) if q else 0
+                out.append((sc + bonus, kind, title, sub, icon, run))
+        if q and self.app.history and not self.space.private:
+            for url, title in self.app.history.search(q, 6):
+                out.append((0.9, "History", title or url, url, "document-open-recent-symbolic",
+                            lambda u=url: self.open_text(u, new=True)))
+        if q:
+            url = to_url(q, self.app.conf["search"])
+            is_search = url and url.startswith(self.app.conf["search"].split("%s")[0])
+            out.append((0.05, "Web", f"Search the web for “{q}”" if is_search else f"Open {url}", "",
+                        "system-search-symbolic", lambda: self.open_text(q, new=True)))
+        out.sort(key=lambda r: -r[0])
+        return out[:40] if q else [r for r in out if r[1] in ("Tab", "Action")][:30]
+
+    def _pal_fill(self, q):
+        lst = self.pal_list
+        while (r := lst.get_row_at_index(0)) is not None:
+            lst.remove(r)
+        for i, (_sc, kind, title, sub, icon, run) in enumerate(self.palette_items(q.strip())):
+            row = Gtk.ListBoxRow(css_classes=["palette-row"])
+            row.run = run
+            b = Gtk.Box(spacing=12, margin_start=10, margin_end=10, margin_top=7, margin_bottom=7)
+            b.append(Gtk.Image(icon_name=icon, pixel_size=18))
+            t = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+            t.append(Gtk.Label(label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END))
+            if sub:
+                t.append(Gtk.Label(label=sub, xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE,
+                                   css_classes=["dim-label", "caption"]))
+            b.append(t)
+            b.append(Gtk.Label(label=kind, css_classes=["palette-kind", "kind-" + kind.lower()],
+                               valign=Gtk.Align.CENTER))
+            row.set_child(b)
+            if i < 8:
+                row.add_css_class(f"pal-d{i}")
+            lst.append(row)
+        first = lst.get_row_at_index(0)
+        if first is not None:
+            lst.select_row(first)
+
+    def _pal_run(self, row):
+        run = getattr(row, "run", None)
+        if self.pal is not None:
+            self.pal.close()
+        if run:
+            GLib.idle_add(lambda: run() and False)
+
+    # ---------------------------------------------------------------- peek
+    def peek(self, url, space):
+        """A floating card over the page with URL in it: Esc drops it, Ctrl+Enter (or the button) keeps it."""
+        self.close_peek(now=True)
+        app = self.app
+        view = WebKit.WebView(network_session=space.session, user_content_manager=space.ucm)
+        view.set_settings(app.wk_settings)
+        view.set_vexpand(True)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["peek-card"], halign=Gtk.Align.CENTER,
+                       valign=Gtk.Align.CENTER, overflow=Gtk.Overflow.HIDDEN)
+        head = Gtk.Box(spacing=8, css_classes=["peek-head"])
+        title = Gtk.Label(label=host_of(url), xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                          css_classes=["heading"])
+        keep = Gtk.Button(label="Open as tab", css_classes=["pill", "suggested-action", "small"],
+                          tooltip_text="Keep it as a tab (Ctrl+Enter)")
+        close = Gtk.Button(icon_name="window-close-symbolic", css_classes=["flat", "circular"],
+                           tooltip_text="Close (Esc)")
+        head.append(Gtk.Image(icon_name="view-reveal-symbolic", css_classes=["dim-label"]))
+        head.append(title)
+        head.append(keep)
+        head.append(close)
+        card.append(head)
+        card.append(view)
+        scrim = Gtk.Box(css_classes=["peek-scrim"], hexpand=True, vexpand=True)
+        click = Gtk.GestureClick()
+        click.connect("released", lambda *_: self.close_peek())
+        scrim.add_controller(click)
+        view.connect("notify::title", lambda v, _p: title.set_text(v.get_title() or host_of(v.get_uri() or url)))
+        keep.connect("clicked", lambda *_: self.keep_peek())
+        close.connect("clicked", lambda *_: self.close_peek())
+        w, h = self.over.get_width(), self.over.get_height()
+        card.set_size_request(max(420, int(w * 0.78)), max(320, int(h * 0.82)))
+        self.over.add_overlay(scrim)
+        self.over.add_overlay(card)
+        self.peek_parts = {"view": view, "card": card, "scrim": scrim, "url": url, "space": space}
+        view.load_uri(url)
+        self._peek_anim(self.peek_parts, 0, 1)
+        view.grab_focus()
+
+    def _peek_anim(self, p, a, b, then=None):
+        def step(v):
+            p["scrim"].set_opacity(v)
+            p["card"].set_opacity(v)
+            p["card"].set_margin_top(int(36 * (1 - v)))
+        if not motion_on():
+            step(b)
+            if then:
+                then()
+            return
+        anim = Adw.TimedAnimation.new(p["card"], a, b, 260 if b > a else 180, Adw.CallbackAnimationTarget.new(step))
+        anim.set_easing(Adw.Easing.EASE_OUT_CUBIC if b > a else Adw.Easing.EASE_IN_CUBIC)
+        if then:
+            anim.connect("done", lambda *_: then())
+        p["anim"] = anim
+        anim.play()
+
+    def close_peek(self, now=False):
+        p = getattr(self, "peek_parts", None)
+        if not p:
+            return
+        self.peek_parts = None
+
+        def gone():
+            p["view"].stop_loading()
+            p["view"].try_close()
+            for w in (p["card"], p["scrim"]):
+                if w.get_parent() is self.over:
+                    self.over.remove_overlay(w)
+        if now:
+            gone()
+        else:
+            self._peek_anim(p, 1, 0, then=gone)
+
+    def keep_peek(self):
+        p = getattr(self, "peek_parts", None)
+        if not p:
+            return
+        url = p["view"].get_uri() or p["url"]
+        self.close_peek()
+        self.add_tab(p["space"], url=url, after=self.cur)
+
+    # ---------------------------------------------------------------- Space looks
+    def go(self, d):
+        """Back (-1) / forward (1). With transitions on, a picture of the page is taken first, so the page can
+        slide away even when the one before comes back from the cache at once."""
+        tab = self.cur
+        if not tab or not (tab.view.can_go_back() if d < 0 else tab.view.can_go_forward()):
+            return
+
+        def now(*_):
+            self.nav_dir = d
+            tab.view.go_back() if d < 0 else tab.view.go_forward()
+        if not (self.app.conf["transitions"] and motion_on() and tab.holder.get_mapped()):
+            now()
+            return
+
+        def shot_done(view, res):
+            try:
+                tab.pre_pic = view.get_snapshot_finish(res)
+            except GLib.Error:
+                tab.pre_pic = None
+            now()
+        tab.view.get_snapshot(WebKit.SnapshotRegion.VISIBLE, WebKit.SnapshotOptions.NONE, None, shot_done)
+
+    def apply_accent(self, space, wipe=False):
+        hexc = space.accent
+        r, g, b = hex_rgb(hexc)
+        self.accent = (r, g, b)
+        br = tuple(round(255 * (c + (1 - c) * 0.25)) for c in (r, g, b))
+        self.accent_css.load_from_string(f"@define-color kuro_accent {hexc}; "
+                                         f"@define-color kuro_accent_bright rgb({br[0]},{br[1]},{br[2]});")
+        if wipe and self.get_mapped():
+            btn = self.space_btns.get(space.id)
+            root = self.wipe.get_parent()
+            ok, pt = btn.compute_point(root, point(btn.get_width() / 2, btn.get_height() / 2)) if btn else (False, None)
+            self.wipe.play(pt.x if ok else 0, pt.y if ok else root.get_height(), self.accent)
+        self.look.load()
+        self.ember.queue_draw()
+
+    def space_look_dialog(self, space=None):
+        sp = space or self.space
+        dlg = Adw.Dialog(title=f"{sp.icon} {sp.name}: look", content_width=440)
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        pg = Adw.PreferencesPage()
+        grp = Adw.PreferencesGroup(description="Each Space has its own colour and can have its own picture behind the "
+                                               "top bar.")
+        name = Adw.EntryRow(title="Name", text=sp.name)
+        icon = Adw.EntryRow(title="Icon (an emoji)", text=sp.icon)
+        grp.add(name)
+        grp.add(icon)
+        pg.add(grp)
+        cg = Adw.PreferencesGroup(title="Colour")
+        swatches = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=8, min_children_per_line=8,
+                               homogeneous=True, margin_top=6, margin_bottom=6)
+        for hexc in ACCENT_CHOICES:
+            b = Gtk.Button(css_classes=["flat", "circular", "swatch"] + (["chosen"] if hexc == sp.accent else []),
+                           tooltip_text=hexc)
+            b.set_child(Gtk.Label(use_markup=True, label=f"<span foreground='{hexc}' size='x-large'>●</span>"))
+            b.connect("clicked", lambda _b, h=hexc: (sp.d.update(accent=h), self._space_changed(sp), dlg.close()))
+            swatches.append(b)
+        cg.add(swatches)
+        pg.add(cg)
+        wg = Adw.PreferencesGroup(title="Behind the top bar")
+        cur = sp.d.get("wallpaper")
+        desk = Adw.ActionRow(title="The desktop wallpaper", activatable=True,
+                             subtitle="Used now" if not cur else "")
+        desk.connect("activated", lambda *_: (sp.d.pop("wallpaper", None), self._space_changed(sp), dlg.close()))
+        pick = Adw.ActionRow(title="A picture of its own…", activatable=True,
+                             subtitle=os.path.basename(cur) if cur else "")
+
+        def picked(fd, res):
+            try:
+                f = fd.open_finish(res)
+            except GLib.Error:
+                return
+            sp.d["wallpaper"] = f.get_path()
+            self._space_changed(sp)
+            dlg.close()
+
+        def choose(*_):
+            fd = Gtk.FileDialog(title="A picture for this Space")
+            flt = Gtk.FileFilter(name="Pictures")
+            flt.add_mime_type("image/*")
+            store = Gio.ListStore.new(Gtk.FileFilter)
+            store.append(flt)
+            fd.set_filters(store)
+            fd.open(self, None, picked)
+        pick.connect("activated", choose)
+        wg.add(desk)
+        wg.add(pick)
+        pg.add(wg)
+
+        def text_saved(*_):
+            sp.d["name"] = name.get_text().strip()[:24] or sp.name
+            sp.d["icon"] = (icon.get_text().strip() or sp.icon)[:4]
+            self._space_changed(sp)
+        name.connect("apply", text_saved)
+        icon.connect("apply", text_saved)
+        name.set_show_apply_button(True)
+        icon.set_show_apply_button(True)
+        tv.set_content(pg)
+        dlg.set_child(tv)
+        dlg.present(self)
+
+    def _space_changed(self, sp):
+        sp.name, sp.icon = sp.d.get("name", sp.name), sp.d.get("icon", sp.icon)
+        self.space_btns[sp.id].set_label(sp.icon)
+        self.app.save_config()
+        if sp is self.space:
+            self.space_title.set_text(f"{sp.icon}  {sp.name.upper()}")
+            self.apply_accent(sp, wipe=True)
+
+    # ---------------------------------------------------------------- site looks: dark mode, Zap, Boosts
+    def apply_styles(self):
+        """Every site style (dark mode, zapped things, your own CSS) as user style sheets for just those sites."""
+        conf = self.app.conf
+        sheets = []
+        frames, level = WebKit.UserContentInjectedFrames.TOP_FRAME, WebKit.UserStyleLevel.USER
+        dark = [p for h in conf["dark_sites"] for p in site_patterns(h)]
+        if dark:
+            sheets.append(WebKit.UserStyleSheet.new(DARK_CSS, frames, level, dark, None))
+        for host, sels in conf["zaps"].items():
+            sels = [x for x in (safe_selector(x) for x in sels) if x]
+            if sels:
+                sheets.append(WebKit.UserStyleSheet.new(
+                    ",\n".join(sels) + " { display: none !important; }", WebKit.UserContentInjectedFrames.ALL_FRAMES,
+                    level, site_patterns(host), None))
+        for host, css in conf["boosts"].items():
+            if isinstance(css, str) and css.strip():
+                sheets.append(WebKit.UserStyleSheet.new(css, frames, level, site_patterns(host), None))
+        for ucm in self.app.ucms:
+            ucm.remove_all_style_sheets()
+            for sh in sheets:
+                ucm.add_style_sheet(sh)
+
+    def site(self, tab=None):
+        tab = tab or self.cur
+        return host_of(tab.uri()).removeprefix("www.") if tab and tab.uri().startswith(("http://", "https://")) else ""
+
+    def _moon_toggled(self, btn):
+        if getattr(self, "_moon_sync", False):
+            return
+        host = self.site()
+        if not host:
+            return
+        sites = [h for h in self.app.conf["dark_sites"] if h != host]
+        if btn.get_active():
+            sites.append(host)
+        self.app.conf["dark_sites"] = sites
+        self.app.save_config()
+        self.apply_styles()
+        replay_css(self.moon_btn, "moon-spin", 600)
+        self.toast(f"{'🌙 Dark' if btn.get_active() else '☀ Normal'} for {host}", 2)
+
+    def zap(self, on=None):
+        if not self.cur or not self.site():
+            self.zap_btn.set_active(False)
+            return
+        on = self.zap_btn.get_active() if on is None else on
+        if on:
+            acc = "#{:02x}{:02x}{:02x}".format(*(round(c * 255) for c in self.accent))
+            self.cur.view.evaluate_javascript(ZAP_JS.replace("ACCENT", acc), -1, "kuro", None, None, None)
+            self.toast("✂ Zap: click anything to hide it on this site for good. Esc when done", 4)
+        else:
+            self.cur.view.evaluate_javascript("window.__kuroZap && window.__kuroZap.stop && window.__kuroZap.stop()",
+                                              -1, "kuro", None, None, None)
+
+    def on_zapped(self, page, sel, what):
+        host = host_of(page).removeprefix("www.")
+        sel = safe_selector(sel)
+        if not host or not sel:
+            return
+        zaps = self.app.conf["zaps"]
+        lst = zaps.setdefault(host, [])
+        if sel not in lst:
+            lst.append(sel)
+        self.app.save_config()
+        self.apply_styles()
+        t = Adw.Toast(title=GLib.markup_escape_text(f"✂ {what or 'That'} hidden on {host}"), button_label="Undo",
+                      timeout=4)
+        t.connect("button-clicked", lambda *_: self.unzap(host, sel))
+        self.toasts.add_toast(t)
+
+    def unzap(self, host, sel=None):
+        lst = self.app.conf["zaps"].get(host, [])
+        if sel is None:
+            lst.clear()
+        elif sel in lst:
+            lst.remove(sel)
+        if not lst:
+            self.app.conf["zaps"].pop(host, None)
+        self.app.save_config()
+        self.apply_styles()
+        if self.cur and self.site() == host:
+            self.cur.view.reload()
+
+    def boost_dialog(self):
+        host = self.site()
+        if not host:
+            self.toast("Boosts work on web pages")
+            return
+        conf = self.app.conf
+        dlg = Adw.Dialog(title=f"Boost {host}", content_width=520, content_height=560)
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        pg = Adw.PreferencesPage()
+        g1 = Adw.PreferencesGroup()
+        dark = Adw.SwitchRow(title="Dark mode", subtitle="Flip this site's colours", active=host in conf["dark_sites"])
+        dark.connect("notify::active", lambda r, _p: self.moon_btn.set_active(r.get_active()))
+        g1.add(dark)
+        pg.add(g1)
+        g2 = Adw.PreferencesGroup(title="Zapped", description="Things you hid with ✂ Zap.")
+        zl = conf["zaps"].get(host, [])
+        if not zl:
+            g2.add(Adw.ActionRow(title="Nothing zapped yet", subtitle="Press ✂ in the top bar, then click things"))
+        for sel in list(zl):
+            r = Adw.ActionRow(title=GLib.markup_escape_text(sel), title_lines=2)
+            rm = Gtk.Button(icon_name="edit-undo-symbolic", css_classes=["flat"], valign=Gtk.Align.CENTER,
+                            tooltip_text="Bring it back")
+            rm.connect("clicked", lambda _b, sel=sel, r=r: (self.unzap(host, sel), g2.remove(r)))
+            r.add_suffix(rm)
+            g2.add(r)
+        pg.add(g2)
+        g3 = Adw.PreferencesGroup(title="Your own CSS", description="Applied to this site only, after its own styles.")
+        buf = Gtk.TextBuffer(text=conf["boosts"].get(host, ""))
+        view = Gtk.TextView(buffer=buf, monospace=True, top_margin=10, bottom_margin=10, left_margin=10,
+                            right_margin=10, css_classes=["card-back"])
+        g3.add(Gtk.ScrolledWindow(child=view, min_content_height=160, css_classes=["card-back-scroll"]))
+        save = Gtk.Button(label="Save CSS", css_classes=["pill", "suggested-action"], margin_top=10,
+                          halign=Gtk.Align.END)
+
+        def saved(*_):
+            css = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+            if css.strip():
+                conf["boosts"][host] = css[:20000]
+            else:
+                conf["boosts"].pop(host, None)
+            self.app.save_config()
+            self.apply_styles()
+            if self.cur:
+                self.cur.view.reload()
+            self.toast(f"Boost saved for {host}", 2)
+        save.connect("clicked", saved)
+        g3.add(save)
+        pg.add(g3)
+        tv.set_content(pg)
+        dlg.set_child(tv)
+        dlg.present(self)
+
+    # ---------------------------------------------------------------- page right-click menu
+    def on_context_menu(self, tab, view, menu, hit):
+        self._menu_tab = tab
+        extra = []
+        if hit.context_is_selection():
+            extra.append(("make-card", "Make Lectern flashcard"))
+        if hit.context_is_link() and (hit.get_link_uri() or "").startswith(("http://", "https://")):
+            self._menu_link = hit.get_link_uri()
+            extra += [("peek-link", "Peek at link  (Shift+click)"), ("phone-link", "Send link to iPhone")]
+        if extra:
+            menu.append(WebKit.ContextMenuItem.new_separator())
+            for name, label in extra:
+                menu.append(WebKit.ContextMenuItem.new_from_gaction(self.lookup_action(name), label, None))
+        return False
+
+    # ---------------------------------------------------------------- Lectern flashcards
+    def make_card(self, tab=None):
+        tab = tab or getattr(self, "_menu_tab", None) or self.cur
+        if not tab:
+            return
+
+        def got(view, res):
+            try:
+                text = view.evaluate_javascript_finish(res).to_string() or ""
+            except GLib.Error:
+                text = ""
+            self.card_dialog(tab, text.strip())
+        tab.view.evaluate_javascript("String(window.getSelection())", -1, "kuro", None, None, got)
+
+    def guess_module(self, tab, mods):
+        codes = [c for c, _t, _col in mods]
+        f = next((f for f in tab.space.folders if f["id"] == tab.folder), None)
+        for text in ((f or {}).get("name", ""), tab.title(), tab.uri()):
+            m = re.search(r"(?i)CS\s?(\d{4})", text or "")
+            if m and ("CS" + m.group(1)) in codes:
+                return "CS" + m.group(1)
+        last = self.app.conf.get("last_module", "")
+        return last if last in codes else ""
+
+    def card_dialog(self, tab, text):
+        mods = self.lectern_modules()
+        dlg = Adw.Dialog(title="New flashcard", content_width=520, css_classes=["card-dialog"])
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_start=18, margin_end=18,
+                      margin_bottom=18)
+        names = ["No module"] + [f"{c}  {t}"[:48] for c, t, _col in mods]
+        module = Gtk.DropDown.new_from_strings(names)
+        guess = self.guess_module(tab, mods)
+        if guess:
+            module.set_selected(1 + [c for c, _t, _col in mods].index(guess))
+        front = Gtk.Entry(placeholder_text="Front: the question or the word", activates_default=True)
+        back = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, css_classes=["card-back"], top_margin=8, bottom_margin=8,
+                            left_margin=10, right_margin=10)
+        text = text[:2000]
+        if text and len(text) <= 80:
+            front.set_text(text)
+        else:
+            back.get_buffer().set_text(text)
+        src = Gtk.CheckButton(label=f"Add the page link ({host_of(tab.uri()) or 'this page'})", active=True)
+        lab = Gtk.Label(label="LECTERN FLASHCARD", xalign=0, css_classes=["hub-head"])
+        for w in (lab, module, front):
+            box.append(w)
+        box.append(Gtk.Label(label="Back", xalign=0, css_classes=["dim-label", "caption"]))
+        box.append(Gtk.ScrolledWindow(child=back, min_content_height=120, css_classes=["card-back-scroll"]))
+        box.append(src)
+        add = Gtk.Button(label="Add to Lectern", css_classes=["pill", "suggested-action"])
+        box.append(add)
+        tv.set_content(box)
+        dlg.set_child(tv)
+        dlg.set_default_widget(add)
+        self._card = {"front": front, "back": back, "add": add, "module": module}
+
+        def save(*_):
+            f = front.get_text().strip()
+            buf = back.get_buffer()
+            b = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False).strip()
+            if not f:
+                front.add_css_class("error")
+                front.grab_focus()
+                return
+            if src.get_active() and tab.uri().startswith(("http://", "https://")):
+                b = (b + "\n\n" if b else "") + f"Source: {tab.title()} — {tab.uri()}"
+            code = mods[module.get_selected() - 1][0] if module.get_selected() > 0 else ""
+            self.app.conf["last_module"] = code
+            self.app.save_config()
+            dlg.close()
+            self.add_card(code, f, b)
+        add.connect("clicked", save)
+        front.connect("activate", save)
+        dlg.present(self)
+        front.grab_focus()
+
+    def add_card(self, module, front, back):
+        tool = os.environ.get("KURO_STUDY") or os.path.join(ROOT, "bin", "kuro-study")
+        try:
+            p = Gio.Subprocess.new([tool, "add", module, front, back],
+                                   Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE)
+        except GLib.Error as e:
+            self.toast(f"Couldn't reach Lectern: {e.message}")
+            return
+
+        def done(proc, res):
+            try:
+                _ok, out, err = proc.communicate_utf8_finish(res)
+            except GLib.Error as e:
+                out, err = "", e.message
+            if proc.get_successful():
+                self.toast(f"🃏 Flashcard {(out or 'added to Lectern').strip()}" + (f" ({module})" if module else ""))
+            else:
+                self.toast(f"Flashcard not added: {(err or out or 'kuro-study failed').strip()[:120]}")
+        p.communicate_utf8_async(None, None, done)
+
+    # ---------------------------------------------------------------- reader mode + read aloud
+    def reader(self, tab=None):
+        if getattr(self, "reader_parts", None):
+            self.close_reader()
+            return
+        tab = tab or self.cur
+        if not tab or not tab.uri().startswith(("http://", "https://")):
+            self.toast("Reader mode works on web pages")
+            return
+
+        def got(view, res):
+            try:
+                art = json.loads(view.evaluate_javascript_finish(res).to_string())
+            except (GLib.Error, ValueError, TypeError):
+                art = None
+            if not art or sum(len((b.get("x") or "")) for b in art.get("blocks") or []) < 200:
+                self.toast("No article found on this page")
+                return
+            self.open_reader(tab, art)
+        tab.view.evaluate_javascript(READER_JS, -1, "kuro", None, None, got)
+
+    def open_reader(self, tab, art):
+        conf = self.app.conf
+        rs = WebKit.Settings(enable_javascript_markup=False, enable_developer_extras=False,
+                             enable_smooth_scrolling=True, auto_load_images=True)
+        view = WebKit.WebView(network_session=WebKit.NetworkSession.new_ephemeral(), settings=rs, vexpand=True)
+        view.connect("decide-policy", self._reader_policy)
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["reader-panel"])
+        bar = Gtk.Box(spacing=4, css_classes=["reader-bar"])
+        bar.append(Gtk.Label(label="READER", css_classes=["hub-head"], margin_start=10))
+        bar.append(Gtk.Box(hexpand=True))
+        play = Gtk.Button(icon_name="media-playback-start-symbolic", css_classes=["flat", "circular", "reader-play"],
+                          tooltip_text="Read it to me")
+        stop = Gtk.Button(icon_name="media-playback-stop-symbolic", css_classes=["flat", "circular"],
+                          tooltip_text="Stop reading", visible=False)
+        for icon, tip, cb in (("zoom-out-symbolic", "Smaller text", lambda *_: self._reader_size(-2)),
+                              ("zoom-in-symbolic", "Bigger text", lambda *_: self._reader_size(2)),
+                              ("font-x-generic-symbolic", "Serif / sans", lambda *_: self._reader_font()),
+                              ("weather-clear-night-symbolic", "Light / sepia / dark", lambda *_: self._reader_theme())):
+            b = Gtk.Button(icon_name=icon, css_classes=["flat", "circular"], tooltip_text=tip)
+            b.connect("clicked", cb)
+            bar.append(b)
+        bar.append(play)
+        bar.append(stop)
+        close = Gtk.Button(icon_name="window-close-symbolic", css_classes=["flat", "circular"], tooltip_text="Close (Esc)")
+        close.connect("clicked", lambda *_: self.close_reader())
+        bar.append(close)
+        panel.append(bar)
+        panel.append(view)
+        self.over.add_overlay(panel)
+        self.reader_parts = {"view": view, "panel": panel, "art": art, "tab": tab, "play": play, "stop": stop}
+        self._reader_render()
+        play.connect("clicked", lambda *_: self.read_aloud())
+        stop.connect("clicked", lambda *_: self.speaker.stop())
+        self.reveal_bar(True)
+        if motion_on():
+            def step(v):
+                panel.set_opacity(v)
+                panel.set_margin_top(int(40 * (1 - v)))
+            a = Adw.TimedAnimation.new(panel, 0, 1, 260, Adw.CallbackAnimationTarget.new(step))
+            a.set_easing(Adw.Easing.EASE_OUT_CUBIC)
+            a.play()
+            self.reader_parts["anim"] = a
+        conf.setdefault("reader", {})
+
+    def _reader_render(self):
+        p = self.reader_parts
+        r = self.app.conf.get("reader") or {}
+        p["view"].load_html(reader_html(p["art"], r.get("theme", "light"), r.get("font", "serif"), r.get("size", 19)),
+                            p["art"].get("url") or "about:blank")
+
+    def _reader_set(self, key, value):
+        r = dict(self.app.conf.get("reader") or {})
+        r[key] = value
+        self.app.conf["reader"] = r
+        self.app.save_config()
+        p = self.reader_parts
+        if key == "size":
+            js = f"document.documentElement.style.setProperty('--fs','{int(value)}px')"
+        else:
+            js = f"document.documentElement.dataset.{key}={json.dumps(str(value))}"
+        p["view"].evaluate_javascript(js, -1, None, None, None, None)
+
+    def _reader_size(self, d):
+        r = self.app.conf.get("reader") or {}
+        self._reader_set("size", max(14, min(30, r.get("size", 19) + d)))
+
+    def _reader_font(self):
+        r = self.app.conf.get("reader") or {}
+        self._reader_set("font", "sans" if r.get("font", "serif") == "serif" else "serif")
+
+    def _reader_theme(self):
+        r = self.app.conf.get("reader") or {}
+        order = ["light", "sepia", "dark"]
+        self._reader_set("theme", order[(order.index(r.get("theme", "light")) + 1) % 3]
+                         if r.get("theme", "light") in order else "light")
+
+    def _reader_policy(self, view, decision, dtype):
+        if dtype != WebKit.PolicyDecisionType.NAVIGATION_ACTION:
+            return False
+        act = decision.get_navigation_action()
+        if act.get_navigation_type() != WebKit.NavigationType.LINK_CLICKED:
+            return False
+        url = act.get_request().get_uri() or ""
+        decision.ignore()
+        if url.startswith(("http://", "https://")):
+            tab = self.reader_parts["tab"] if self.reader_parts else self.cur
+            self.close_reader()
+            tab.load(url)
+        return True
+
+    def close_reader(self):
+        p = getattr(self, "reader_parts", None)
+        if not p:
+            return False
+        self.reader_parts = None
+        self.speaker.stop()
+        p["view"].stop_loading()
+        p["view"].try_close()
+        if p["panel"].get_parent() is self.over:
+            self.over.remove_overlay(p["panel"])
+        return True
+
+    def read_aloud(self):
+        p = self.reader_parts
+        if not p:
+            return
+        sp = self.speaker
+        if sp.playing:
+            sp.toggle()
+            p["play"].set_icon_name("media-playback-start-symbolic" if sp.paused() else
+                                    "media-playback-pause-symbolic")
+            return
+        if not sp.piper():
+            self.voice_help(missing="piper")
+            return
+        if not sp.voice():
+            self.voice_help(missing="voice")
+            return
+        chunks = speech_chunks(p["art"].get("blocks"))
+        if not chunks:
+            return
+
+        def on_chunk(k):
+            q = self.reader_parts
+            if not q:
+                return
+            q["stop"].set_visible(k is not None)
+            q["play"].set_icon_name("media-playback-pause-symbolic" if k is not None else
+                                    "media-playback-start-symbolic")
+            js = ("document.querySelectorAll('.reading').forEach(e=>e.classList.remove('reading'));" +
+                  ("" if k is None else f"const e=document.querySelector('[data-k=\"{int(k)}\"]');"
+                   "if(e){e.classList.add('reading');e.scrollIntoView({behavior:'smooth',block:'center'})}"))
+            q["view"].evaluate_javascript(js, -1, None, None, None, None)
+        sp.on_chunk = on_chunk
+        sp.start(chunks)
+        p["play"].set_icon_name("media-playback-pause-symbolic")
+        p["stop"].set_visible(True)
+
+    def voice_help(self, missing):
+        if missing == "piper":
+            dlg = Adw.AlertDialog(heading="Read aloud needs Piper",
+                                  body="Piper is the offline voice. Install it once in a terminal:\n\n"
+                                       "paru -S piper-tts\n\nthen press ▶ again.")
+            dlg.add_response("copy", "Copy the command")
+            dlg.add_response("ok", "OK")
+            dlg.connect("response", lambda _d, r: r == "copy" and self.get_clipboard().set("paru -S piper-tts"))
+            dlg.present(self)
+            return
+        dlg = Adw.AlertDialog(heading="Download the voice?",
+                              body="Read aloud uses Piper's “Alba” British English voice (about 63 MB, once, from "
+                                   "huggingface.co). It stays on this laptop.")
+        dlg.add_response("cancel", "Not now")
+        dlg.add_response("get", "Download")
+        dlg.set_response_appearance("get", Adw.ResponseAppearance.SUGGESTED)
+        dlg.connect("response", lambda _d, r: r == "get" and self.download_voice())
+        dlg.present(self)
+
+    def download_voice(self):
+        d = os.path.join(DATA_DIR, "voices")
+        os.makedirs(d, exist_ok=True)
+        session = WebKit.NetworkSession.new_ephemeral()
+        left = {"n": 2}
+        self.toast("Downloading the voice…", 4)
+
+        def one(name):
+            dl = session.download_uri(f"{VOICE_URL}{name}")
+            dest = os.path.join(d, VOICE + name)
+
+            def decide(dl_, _n):
+                dl_.set_allow_overwrite(True)
+                dl_.set_destination(dest + ".part")
+                return True
+
+            def finished(dl_):
+                if not os.path.exists(dest + ".part") or os.path.getsize(dest + ".part") < 100:
+                    return
+                os.replace(dest + ".part", dest)
+                left["n"] -= 1
+                if left["n"] == 0:
+                    self.toast("Voice ready: press ▶ to listen")
+            dl.connect("decide-destination", decide)
+            dl.connect("finished", finished)
+            dl.connect("failed", lambda _d, e: self.toast(f"Voice download failed: {e.message}"))
+        one(".onnx")
+        one(".onnx.json")
+
+    # ---------------------------------------------------------------- send to iPhone (GSConnect)
+    def send_to_phone(self, url):
+        if not url or not url.startswith(("http://", "https://")):
+            self.toast("Only web pages can go to the phone")
+            return
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        name = os.environ.get("KURO_GSCONNECT", "org.gnome.Shell.Extensions.GSConnect")
+        root = "/org/gnome/Shell/Extensions/GSConnect"
+
+        def got(conn, res):
+            try:
+                objs = conn.call_finish(res).unpack()[0]
+            except GLib.Error:
+                self.toast("📱 GSConnect isn't running, so there's no phone to send to")
+                return
+            phones = []
+            for path, ifaces in objs.items():
+                dev = ifaces.get("org.gnome.Shell.Extensions.GSConnect.Device")
+                if dev and dev.get("Paired"):
+                    phones.append((bool(dev.get("Connected")), dev.get("Name", "phone"), path))
+            if not phones:
+                self.toast("📱 No phone paired in GSConnect")
+                return
+            phones.sort(reverse=True)
+            connected, pname, path = phones[0]
+            if not connected:
+                self.toast(f"📱 {pname} isn't connected: open KDE Connect on it, then try again")
+                return
+            conn.call(name, path, "org.gtk.Actions", "Activate",
+                      GLib.Variant("(sava{sv})", ("shareUri", [GLib.Variant("s", url)], {})), None,
+                      Gio.DBusCallFlags.NONE, 8000, None,
+                      lambda c, r: self._sent(c, r, pname))
+        bus.call(name, root, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", None,
+                 GLib.VariantType("(a{oa{sa{sv}}})"), Gio.DBusCallFlags.NONE, 5000, None, got)
+
+    def _sent(self, conn, res, pname):
+        try:
+            conn.call_finish(res)
+            self.toast(f"📱 Sent to {pname}")
+        except GLib.Error:
+            self.toast(f"📱 Couldn't reach {pname}: is it awake with KDE Connect open?")
+
+    # ---------------------------------------------------------------- sign-ins
+    def sync_key(self):
+        """🔑 in the address box: when the page has a sign-in form or you have a saved sign-in for it."""
+        tab = self.cur
+        origin = login_origin(tab.uri()) if tab else None
+        self._key_origin = origin
+
+        def show(on, tip):
+            self.address.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY,
+                                                 "dialog-password-symbolic" if on else None)
+            if on:
+                self.address.set_icon_tooltip_text(Gtk.EntryIconPosition.SECONDARY, tip)
+        if not origin or tab.space.private:
+            show(False, "")
+            return
+
+        def got(users):
+            if origin != getattr(self, "_key_origin", None):
+                return
+            if users:
+                show(True, f"Sign in with a saved password ({len(users)})")
+            else:
+                show(tab.pwform, "No saved sign-in for this site yet: sign in once and Kuro offers to keep it")
+        Logins.users(origin, tab.space.id, got)
+
+    def on_login(self, tab, msg):
+        """A sign-in form was sent: offer to keep the password in GNOME Keyring (never in Private)."""
+        origin = login_origin(tab.uri())
+        user, pw = str(msg.get("user") or "")[:200], str(msg.get("pass") or "")
+        if (tab.space.private or not origin or not pw or len(pw) > 1000 or msg.get("origin") != origin
+                or origin in self.app.conf["never_save"]):
+            return
+        key = (origin, user, pw)
+        if key == getattr(self, "_last_login", None):
+            return
+        self._last_login = key
+
+        def known(old):
+            if old == pw:
+                return
+            host = urlsplit(origin).hostname
+            dlg = Adw.AlertDialog(heading="Update the saved password?" if old else "Keep this password?",
+                                  body=f"Kuro Browser can keep the password for {user or 'this account'} on {host} in "
+                                       f"GNOME Keyring ({tab.space.icon} {tab.space.name} only). It's only filled in "
+                                       f"when you click 🔑 in the address box.")
+            dlg.add_response("never", "Never for this site")
+            dlg.add_response("no", "Not now")
+            dlg.add_response("save", "Update" if old else "Keep it")
+            dlg.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+            dlg.set_close_response("no")
+
+            def answered(_d, r):
+                if r == "save":
+                    Logins.save(origin, user, pw, tab.space.id,
+                                lambda ok: (self.toast("🔑 Kept in GNOME Keyring" if ok else
+                                                       "Couldn't reach GNOME Keyring"), self.sync_key()))
+                elif r == "never":
+                    self.app.conf["never_save"].append(origin)
+                    self.app.save_config()
+            dlg.connect("response", answered)
+            dlg.present(self)
+            self._login_dlg = dlg
+        Logins.password(origin, user, tab.space.id, known)
+
+    def key_menu(self):
+        tab = self.cur
+        origin = login_origin(tab.uri()) if tab else None
+        if not origin or tab.space.private:
+            return
+        sp = tab.space
+
+        def got(users):
+            items = [(f"Sign in as {u or '(no user name)'}", lambda u=u: self.fill_login(
+                tab, origin, u)) for u in users]
+            if not items:
+                items = [("No saved sign-in for this site", lambda: None)]
+            r = self.address.get_icon_area(Gtk.EntryIconPosition.SECONDARY)
+            self.popover_menu(self.address, r.x + r.width / 2, r.y + r.height, items)
+        Logins.users(origin, sp.id, got)
+
+    def fill_login(self, tab, origin, user):
+        if login_origin(tab.uri()) != origin:        # the page moved on: don't hand the password to someone else
+            return
+
+        def got(pw):
+            if pw is None or login_origin(tab.uri()) != origin:
+                return
+            tab.view.evaluate_javascript(f"window.__kuroFill ? window.__kuroFill({json.dumps(user)}, "
+                                         f"{json.dumps(pw)}) : 0", -1, "kuro", None, None, None)
+        Logins.password(origin, user, tab.space.id, got)
+
+    # ---------------------------------------------------------------- memory: sleeping tabs + meter
+    def sleep_check(self):
+        mins = self.app.conf["sleep_minutes"]
+        if mins and mins > 0:
+            cutoff = time.monotonic() - mins * 60
+            n = sum(1 for sp in self.app.spaces for t in sp.tabs if t.last_seen < cutoff and t.sleep())
+            if n:
+                self.update_ram()
+        return GLib.SOURCE_CONTINUE
+
+    def sleep_now(self):
+        before = self.ram_bytes()
+        n = sum(1 for sp in self.app.spaces for t in sp.tabs if t.sleep())
+        if not n:
+            self.toast("No background tabs to put to sleep")
+            return
+
+        def report():
+            freed = max(0, before - self.ram_bytes())
+            self.toast(f"💤 {n} tab{'s' if n != 1 else ''} asleep" + (f", {human_bytes(freed)} freed" if freed else ""))
+            self.update_ram()
+            return GLib.SOURCE_REMOVE
+        GLib.timeout_add(1200, report)
+
+    @staticmethod
+    def ram_bytes():
+        return process_tree_rss(os.getpid())
+
+    def update_ram(self):
+        if not self.get_mapped():
+            return GLib.SOURCE_CONTINUE
+        used = self.ram_bytes()
+        asleep = sum(1 for sp in self.app.spaces for t in sp.tabs if t.asleep)
+        self.ram_lbl.set_text(human_bytes(used))
+        for c in ("ram-warn", "ram-high"):
+            self.ram_btn.remove_css_class(c)
+        if used > 3 * 2**30:
+            self.ram_btn.add_css_class("ram-high")
+        elif used > 1.5 * 2**30:
+            self.ram_btn.add_css_class("ram-warn")
+        self.ram_btn.set_tooltip_text(f"Kuro Browser is using {human_bytes(used)} of memory"
+                                      + (f" · {asleep} tab{'s' if asleep != 1 else ''} asleep" if asleep else "")
+                                      + "\nClick: put background tabs to sleep now")
+        return GLib.SOURCE_CONTINUE
+
+    # ---------------------------------------------------------------- previews
+    def preview_later(self, row):
+        self.preview_cancel(None)
+        self._prev_row = row
+        self._prev_id = GLib.timeout_add(450, self._preview_show)
+
+    def preview_cancel(self, row):
+        if row is not None and row is not getattr(self, "_prev_row", None):
+            return
+        if getattr(self, "_prev_id", 0):
+            GLib.source_remove(self._prev_id)
+        self._prev_id = 0
+        pop = getattr(self, "_prev_pop", None)
+        if pop is not None:
+            pop.popdown()
+        self._prev_row = None
+
+    def _preview_show(self):
+        self._prev_id = 0
+        row = self._prev_row
+        if row is None or not row.get_mapped():
+            return GLib.SOURCE_REMOVE
+        t = row.tab
+        if t is self.cur and not t.asleep:
+            t.capture_thumb()
+        pop = getattr(self, "_prev_pop", None)
+        if pop is None:
+            pop = self._prev_pop = Gtk.Popover(autohide=False, can_focus=False, position=Gtk.PositionType.RIGHT,
+                                               css_classes=["tab-preview"])
+        if pop.get_parent() is not None:
+            pop.unparent()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, width_request=300)
+        if t.thumb is not None:
+            pic = Gtk.Picture(paintable=t.thumb, can_shrink=True, content_fit=Gtk.ContentFit.COVER,
+                              height_request=170, css_classes=["preview-pic"])
+            box.append(pic)
+        box.append(Gtk.Label(label=t.title(), xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=36,
+                             css_classes=["heading"]))
+        sub = host_of(t.uri()) or t.uri()
+        if t.asleep:
+            sub += "  ·  💤 asleep"
+        box.append(Gtk.Label(label=sub, xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=40,
+                             css_classes=["dim-label", "caption"]))
+        pop.set_child(box)
+        pop.set_parent(row)
+        pop.popup()
+        return GLib.SOURCE_REMOVE
 
     def new_tab(self, url=NEWTAB, space=None):
         tab = self.add_tab(space or self.space, url=url)
         if url == NEWTAB:
             GLib.timeout_add(150, lambda: tab.view.grab_focus() and False)
+        if self.app.conf["transitions"] and self.ready:
+            GLib.timeout_add(20, lambda: self._zoom_in(tab) and False)
         return tab
+
+    def _zoom_in(self, tab):
+        """The new tab grows out of the + button."""
+        st = tab.stage
+        if not st.get_mapped():
+            return
+        b = self.new_btn
+        ok, pt = b.compute_point(st, point(0, 0)) if b.get_mapped() else (False, None)
+        r = (pt.x, pt.y, b.get_width(), b.get_height()) if ok else (st.get_width() / 2 - 40, 20, 80, 40)
+        tab.fx.play("zoom", ms=340, from_rect=r, colour=self.accent)
 
     def open_text(self, text, new=True):
         url = to_url(text, self.app.conf["search"])
@@ -1611,8 +4111,15 @@ class BrowserWindow(Adw.ApplicationWindow):
         sp.tabs.remove(tab)
         if tab.row.get_parent():
             tab.row.get_parent().remove(tab.row)
-        if self.right is tab:
-            self.split_btn.set_active(False)
+        self.preview_cancel(None)
+        if tab in self.extra:
+            self.extra.remove(tab)
+            if self.cur is tab:
+                self.cur = self.left
+            if not self.extra:
+                self.split_btn.set_active(False)
+            self.show_tabs()
+        self.media.forget(tab)
         if sp.current is tab:
             sp.current = None
         if self.left is tab:
@@ -1623,7 +4130,8 @@ class BrowserWindow(Adw.ApplicationWindow):
                 self.show_tabs()
                 self.new_tab()
         tab.destroy()
-        self.pinned_label.set_visible(any(t.pinned for t in self.space.tabs))
+        if sp is self.space:
+            self.rebuild_rows()
         self.app.save_session()
 
     def reopen(self):
@@ -1634,7 +4142,22 @@ class BrowserWindow(Adw.ApplicationWindow):
     def select(self, tab):
         if tab.space is not self.space:
             self.space_btns[tab.space.id].set_active(True)
-        if tab is self.right:
+        # what goes off screen: picking a tab already beside it in the split hides nothing; otherwise the main one
+        leaving = [] if tab in self.extra or self.left is tab or self.left is None else [self.left]
+        for t in self.panes:
+            if t is not tab:
+                t.last_seen = time.monotonic()
+                t.capture_thumb()
+        if tab not in self.extra:
+            for t in leaving:              # a playing video follows you out of its tab in a PiP window
+                if self.app.conf["auto_pip"] and not t.pip and self.media.playing_video(t):
+                    self.pip(t)
+        if tab.folder and tab.row.get_parent() is None:     # inside a shut folder: open it
+            f = next((f for f in tab.space.folders if f["id"] == tab.folder), None)
+            if f:
+                f["open"] = True
+                self.rebuild_rows()
+        if tab in self.extra:
             self.cur = tab
         else:
             self.left = tab
@@ -1646,18 +4169,16 @@ class BrowserWindow(Adw.ApplicationWindow):
 
     def show_tabs(self):
         """Put the left (and split) tab into the content area and mark the sidebar."""
+        panes = self.panes
         for sp in self.app.spaces:
             for t in sp.tabs:
-                t.holder.set_visible(t is self.left or t is self.right)
-                if t is self.right:
-                    t.holder.add_css_class("split-right")
-                else:
-                    t.holder.remove_css_class("split-right")
-        if self.left and self.right:
-            self.deck.reorder_child_after(self.right.holder, self.left.holder)
-        for t in (self.left, self.right):
-            if t:
-                t.ensure_loaded()
+                t.holder.set_visible(t in panes)
+                for cls, on in (("split-right", t in self.extra), ("pane-active", len(panes) > 1 and t is self.cur)):
+                    t.holder.add_css_class(cls) if on else t.holder.remove_css_class(cls)
+        self.deck.order = [t.holder for t in panes]
+        self.deck.queue_allocate()
+        for t in panes:
+            t.ensure_loaded()
         row = self.cur.row if self.cur and self.cur.space is self.space else None
         for lb in (self.pinned_list, self.tab_list):
             if row is not None and row.get_parent() is lb:
@@ -1669,11 +4190,20 @@ class BrowserWindow(Adw.ApplicationWindow):
             t.row.update()
 
     def _row_selected(self, _lb, row):
-        if row is not None and row.tab is not self.cur:
+        if isinstance(row, TabRow) and row.tab is not self.cur:
             self.select(row.tab)
 
+    @property
+    def panes(self):
+        """The tabs on screen, main one first."""
+        return ([self.left] if self.left is not None else []) + list(self.extra)
+
+    @property
+    def right(self):
+        return self.extra[0] if self.extra else None
+
     def on_view_focus(self, tab):
-        if tab in (self.left, self.right) and tab is not self.cur:
+        if tab in self.panes and tab is not self.cur:
             self.cur = tab
             self.show_tabs()
             self.on_tab_changed(tab)
@@ -1697,13 +4227,11 @@ class BrowserWindow(Adw.ApplicationWindow):
             return
         self.split_btn.set_active(False)
         self.space = space
-        for lb in (self.pinned_list, self.tab_list):
-            while (r := lb.get_row_at_index(0)) is not None:
-                lb.remove(r)
-        for t in space.tabs:
-            self._insert_row(t)
-        self.pinned_label.set_visible(any(t.pinned for t in space.tabs))
+        self.left = self.cur = None
+        self.rebuild_rows()
         self.space_title.set_text(f"{space.icon}  {space.name.upper()}")
+        self.apply_accent(space, wipe=self.ready and getattr(self, "_shown_space", None) is not None)
+        self._shown_space = space
         if space.private:
             self.add_css_class("private")
         else:
@@ -1724,13 +4252,11 @@ class BrowserWindow(Adw.ApplicationWindow):
 
     def toggle_pin(self, tab):
         tab.pinned = not tab.pinned
-        if tab.row.get_parent():
-            tab.row.get_parent().remove(tab.row)
         sp = tab.space
         sp.tabs.remove(tab)
         sp.tabs.insert(len([t for t in sp.tabs if t.pinned]) if tab.pinned else len(sp.tabs), tab)
         if sp is self.space:
-            self._insert_row(tab)
+            self.rebuild_rows()
         self.show_tabs()
         self.app.save_session()
 
@@ -1745,51 +4271,80 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.toast(f"Moved to {space.icon} {space.name} (signed-in state stays behind: Spaces are separate)")
 
     def tab_menu(self, tab, row, x, y):
-        pop = Gtk.Popover(has_arrow=False)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         items = [("Unpin" if tab.pinned else "Pin", lambda: self.toggle_pin(tab)),
+                 ("Folder", self.folder_items(tab)),
                  ("Open in split", lambda: self.open_in_split(tab)),
                  ("Duplicate", lambda: self.add_tab(tab.space, url=tab.uri(), after=tab)),
                  ("Picture-in-picture", lambda: self.pip(tab))]
+        items.append(("Send to iPhone 📱", lambda: self.send_to_phone(tab.uri())))
+        if tab.can_sleep():
+            items.append(("Put to sleep now 💤", lambda: tab.sleep() and self.update_ram()))
         items += [(f"Move to {s.icon} {s.name}", lambda s=s: self.move_to_space(tab, s))
                   for s in self.app.spaces if s is not tab.space]
-        items.append(("Close", lambda: self.close_tab(tab)))
-        for label, cb in items:
-            b = Gtk.Button(label=label, css_classes=["flat"])
-            b.get_child().set_xalign(0)
-            b.connect("clicked", lambda _b, cb=cb: (pop.popdown(), cb()))
-            box.append(b)
-        pop.set_child(box)
-        pop.set_parent(row)
-        rect = Gdk.Rectangle()
-        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
-        pop.set_pointing_to(rect)
-        pop.connect("closed", lambda p: GLib.idle_add(p.unparent))
-        pop.popup()
+        items += [None, ("Close", lambda: self.close_tab(tab))]
+        self.popover_menu(row, x, y, items)
 
     # ---------------------------------------------------------------- split & pip
     def set_split(self, on):
-        if on and not self.right:
-            others = [t for t in self.space.tabs if t is not self.left]
-            self.right = others[-1] if others else None
-            if self.right is None:
-                self.right = self.add_tab(self.space, url=NEWTAB, select=False)
-            self.cur = self.right
-        elif not on and self.right:
-            if self.cur is self.right:
-                self.cur = self.left
-            self.right = None
+        self.set_grid(2 if on else 1)
+
+    def set_grid(self, n):
+        """Show N pages at once (1-4): the main tab plus the tabs you looked at last."""
+        n = max(1, min(4, n))
+        want = n - 1
+        if want < len(self.extra):
+            for t in self.extra[want:]:
+                if self.cur is t:
+                    self.cur = self.left
+            self.extra = self.extra[:want]
+        while len(self.extra) < want:
+            others = sorted((t for t in self.space.tabs if t not in self.panes), key=lambda t: -t.last_seen)
+            t = others[0] if others else self.add_tab(self.space, url=NEWTAB, select=False)
+            self.extra.append(t)
+            self.cur = t
+        self._split_sync()
         self.show_tabs()
         if self.cur:
             self.on_tab_changed(self.cur)
 
+    def _split_sync(self):
+        on = bool(self.extra)
+        if self.split_btn.get_active() != on:
+            self._split_guard = True
+            self.split_btn.set_active(on)
+            self._split_guard = False
+
     def open_in_split(self, tab):
         if tab is self.left:
             return
-        self.right = tab
+        if tab not in self.extra:
+            if len(self.extra) < 3:
+                self.extra.append(tab)
+            else:
+                self.extra[-1] = tab
         self.cur = tab
-        if not self.split_btn.get_active():
-            self.split_btn.set_active(True)
+        self._split_sync()
+        self.show_tabs()
+        self.on_tab_changed(tab)
+
+    def put_in_slot(self, tab, i, add):
+        """A tab dropped on the page area: into slot I (0 = main), or into a new slot."""
+        panes = self.panes
+        if tab in panes:
+            if add or i >= len(panes) or panes[i] is tab:
+                return
+            j = panes.index(tab)
+            panes[i], panes[j] = panes[j], panes[i]
+        elif add and len(panes) < 4:
+            panes.append(tab)
+        elif i < len(panes):
+            panes[i] = tab
+        else:
+            panes.append(tab)
+        self.left, self.extra = panes[0], panes[1:4]
+        self.left.space.current = self.left
+        self.cur = tab
+        self._split_sync()
         self.show_tabs()
         self.on_tab_changed(tab)
 
@@ -1824,11 +4379,12 @@ class BrowserWindow(Adw.ApplicationWindow):
         uri = tab.view.get_uri() or ""
         self._sync_lock(tab, uri)
         if switched:
+            self.sync_key()
             self.slash.play()
             self.reveal_bar(True)
             self.set_shield_count(len(tab.trackers), ping=False)
         self.look.set_tint(tab.colour() if uri.startswith(("http://", "https://"))
-                           else (0.88, 0.11, 0.18) if uri.startswith("kuro://") else None)
+                           else self.accent if uri.startswith("kuro://") else None)
         self.back_btn.set_sensitive(tab.view.can_go_back())
         self.fwd_btn.set_sensitive(tab.view.can_go_forward())
         self.reload_btn.set_icon_name("process-stop-symbolic" if tab.view.is_loading() else
@@ -1840,6 +4396,14 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.shield_btn.set_active(web and not site_match(host, self.app.conf["shield_off"]))
         self._shield_sync = False
         self._shield_tooltip()
+        site = host.removeprefix("www.")
+        self._moon_sync = True
+        self.moon_btn.set_active(bool(site) and site in self.app.conf["dark_sites"])
+        self._moon_sync = False
+        for b in (self.moon_btn, self.zap_btn):
+            b.set_visible(web)
+        if switched and self.zap_btn.get_active():
+            self.zap_btn.set_active(False)
         self.update_address()
         self.on_progress(tab)
 
@@ -1884,7 +4448,8 @@ class BrowserWindow(Adw.ApplicationWindow):
         n = self.shield_target
         stopped = f"\n{n} tracker{'s' if n != 1 else ''} stopped on this page (at least)" if on and n else ""
         self.shield_btn.set_tooltip_text(f"Tracker & ad blocking on {host or 'this site'}: "
-                                         f"{'on' if on else 'off'} (click to switch){stopped}")
+                                         f"{'on' if on else 'off'} (click to switch){stopped}\n"
+                                         f"{self.app.lists_status()}")
 
     def set_shield_count(self, n, ping=True):
         """Show N on the shield, counting up to it; a small ripple when it goes up."""
@@ -1920,7 +4485,8 @@ class BrowserWindow(Adw.ApplicationWindow):
     def on_page_message(self, msg):
         """From PAGE_WATCH (Kuro's own script world): what a page asked to load, and its scrolling."""
         page = msg.get("page") or ""
-        tabs = [t for sp in self.app.spaces for t in sp.tabs if (t.view.get_uri() or "") == page]
+        spaces = [msg["space"]] if isinstance(msg.get("space"), Space) else self.app.spaces
+        tabs = [t for sp in spaces for t in sp.tabs if (t.view.get_uri() or "") == page]
         if msg.get("k") == "res":
             host = host_of(page)
             on = self.app.conf["block_trackers"] and not site_match(host, self.app.conf["shield_off"])
@@ -1932,6 +4498,21 @@ class BrowserWindow(Adw.ApplicationWindow):
                     t.trackers.update(u for u in new if match.blocked(u, host))
                 if t is self.cur:
                     self.set_shield_count(len(t.trackers))
+        elif msg.get("k") == "pwform":
+            for t in tabs:
+                t.pwform = True
+            if self.cur in tabs:
+                self.sync_key()
+        elif msg.get("k") == "login" and tabs:
+            self.on_login(tabs[0], msg)
+        elif msg.get("k") == "media":
+            m = msg.get("m") if isinstance(msg.get("m"), dict) else None
+            for t in tabs[:1]:
+                self.media.update(t, m)
+        elif msg.get("k") == "zap" and self.cur in tabs:
+            self.on_zapped(page, msg.get("sel"), str(msg.get("what") or "")[:40])
+        elif msg.get("k") == "zap-done":
+            self.zap_btn.set_active(False)
         elif msg.get("k") == "scroll" and self.cur in tabs and self.app.conf["bar_autohide"]:
             down, y = msg.get("dir") == 1, msg.get("y", 0)
             if down and isinstance(y, (int, float)) and y > 80:
@@ -2239,18 +4820,18 @@ class KuroBrowser(Adw.Application):
         s.set_enable_webrtc(True)
         s.set_enable_media_stream(True)
         s.set_enable_encrypted_media(False)
-        self.ucm = WebKit.UserContentManager()
         self.trackers = None
-        self.ucm.register_script_message_handler("kuroBar", "kuro")
-        self.ucm.connect("script-message-received::kuroBar", self._bar_message)
-        self.ucm.add_script(WebKit.UserScript.new_for_world(
-            PAGE_WATCH, WebKit.UserContentInjectedFrames.TOP_FRAME, WebKit.UserScriptInjectionTime.END, "kuro",
-            None, None))
-        self.filters_ready = False
-        self.compile_filters()
         self.spaces = [Space(self, d) for d in self.conf["spaces"] if isinstance(d, dict) and d.get("id")]
         if not self.spaces:
             self.spaces = [Space(self, d) for d in DEFAULTS["spaces"]]
+        self.filters_ready = False
+        self.compile_filters()
+        GLib.timeout_add_seconds(int(os.environ.get("KURO_LISTS_DELAY", "20")), self.lists_check)
+        GLib.timeout_add_seconds(6 * 3600, lambda: self.lists_check() or True)
+
+    @property
+    def ucms(self):
+        return [sp.ucm for sp in self.spaces]
 
     def do_command_line(self, cmd):
         args = cmd.get_arguments()[1:]
@@ -2258,6 +4839,7 @@ class KuroBrowser(Adw.Application):
         text = " ".join(a for a in args if not a.startswith("--"))
         if first:
             self.win = BrowserWindow(self)
+            self.win.apply_styles()
             self.win.start(self.restore_session(), create=not text)
         if text:
             url = text if re.match(r"^(https?|file|kuro):", text) else to_url(text, self.conf["search"])
@@ -2276,13 +4858,7 @@ class KuroBrowser(Adw.Application):
         Adw.Application.do_shutdown(self)
 
     # -- tracker blocking
-    def compile_filters(self, then=None):
-        if not self.conf["block_trackers"]:
-            self.ucm.remove_all_filters()
-            self.filters_ready = True
-            if then:
-                then()
-            return
+    def _base_rules(self):
         rules = []
         files = [os.path.join(HERE, "blocklist.json")]
         extra = os.path.join(CONF_DIR, "blocklists")
@@ -2295,29 +4871,161 @@ class KuroBrowser(Adw.Application):
                 rules += data if isinstance(data, list) else []
             except (OSError, ValueError) as e:
                 print(f"kuro-browser: skipping blocklist {path}: {e}", file=sys.stderr)
-        self.trackers = TrackerMatch(rules)
-        rules = shield_rules(rules, self.conf["shield_off"])
-        store = WebKit.UserContentFilterStore.new(os.path.join(CACHE_DIR, "filters"))
-        data = GLib.Bytes.new(json.dumps(rules).encode())
+        return rules
 
-        def saved(st, res):
-            try:
-                flt = st.save_finish(res)
-                self.ucm.remove_all_filters()
-                self.ucm.add_filter(flt)
-            except GLib.Error as e:
-                print(f"kuro-browser: blocklist failed to compile: {e.message}", file=sys.stderr)
+    def lists_dir(self):
+        return os.path.join(CACHE_DIR, "lists")
+
+    def _list_rules(self):
+        """(rules, domains) converted from EasyList + EasyPrivacy, if downloaded and switched on."""
+        if not self.conf["strong_blocking"]:
+            return [], []
+        try:
+            with open(os.path.join(self.lists_dir(), "converted.json")) as f:
+                data = json.load(f)
+            return data.get("rules", []), data.get("domains", [])
+        except (OSError, ValueError, AttributeError):
+            return [], []
+
+    def compile_filters(self, then=None):
+        """Blocking rules into WebKit. The small built-in list goes in at once; the big lists (compiled once per
+        update, ~10 s, cached under a name made from their contents) take over when ready."""
+        if not self.conf["block_trackers"]:
+            for ucm in self.ucms:
+                ucm.remove_all_filters()
             self.filters_ready = True
             if then:
                 then()
-        store.save("kuro", data, None, saved)
+            return
+        base = self._base_rules()
+        big, doms = self._list_rules()
+        self.trackers = TrackerMatch(base, doms)
+        store = WebKit.UserContentFilterStore.new(os.path.join(CACHE_DIR, "filters"))
+        gen = self._filter_gen = getattr(self, "_filter_gen", 0) + 1
 
-    def _bar_message(self, _ucm, value):
+        def ident(rules):
+            import hashlib
+            return "kuro-" + hashlib.sha1(json.dumps(rules, sort_keys=True).encode()).hexdigest()[:20]
+
+        state = {"final": False}
+
+        def use(flt, final):
+            if gen != self._filter_gen or state["final"]:     # the full list is in: a late quick one can't replace it
+                return
+            state["final"] = final
+            for ucm in self.ucms:
+                ucm.remove_all_filters()
+                ucm.add_filter(flt)
+            self.filters_ready = True
+            if final:
+                self.filter_id = flt.get_identifier()
+                store.fetch_identifiers(None, lambda st, r: [st.remove(i, None, lambda *_: None)
+                                                             for i in st.fetch_identifiers_finish(r)
+                                                             if i != self.filter_id and i.startswith("kuro")])
+                if then:
+                    then()
+
+        def compile_(rules, final):
+            name = ident(rules)
+
+            def saved(st, res):
+                try:
+                    use(st.save_finish(res), final)
+                except GLib.Error as e:
+                    print(f"kuro-browser: blocklist failed to compile: {e.message}", file=sys.stderr)
+                    if final and big:          # the big lists didn't take: keep the small one
+                        self.toast_soon("Blocking lists didn't load; using the built-in list")
+                    if final and then:
+                        then()
+
+            def looked(st, res):
+                try:
+                    use(st.load_finish(res), final)
+                except GLib.Error:
+                    st.save(name, GLib.Bytes.new(json.dumps(rules).encode()), None, saved)
+            store.load(name, None, looked)
+        quick = shield_rules(base, self.conf["shield_off"])
+        if big:
+            compile_(quick, False)
+            compile_(shield_rules(base + big, self.conf["shield_off"]), True)
+        else:
+            compile_(quick, True)
+
+    def toast_soon(self, text):
+        if self.win:
+            self.win.toast(text, 5)
+
+    def lists_check(self, force=False):
+        """Fetch EasyList + EasyPrivacy again if a week has passed (or FORCE), convert, recompile."""
+        if not self.conf["strong_blocking"] or getattr(self, "_lists_busy", False):
+            return GLib.SOURCE_REMOVE
+        meta = os.path.join(self.lists_dir(), "converted.json")
+        age = time.time() - os.path.getmtime(meta) if os.path.exists(meta) else 1e12
+        if age < 7 * 86400 and not force:
+            return GLib.SOURCE_REMOVE
+        self._lists_busy = True
+        urls = [u for u in (os.environ.get("KURO_LISTS") or "").split(",") if u] or LIST_URLS
+        texts = {}
+        session = Soup.Session(timeout=60, user_agent="KuroBrowser")
+
+        def got(sess, res, url):
+            try:
+                data = sess.send_and_read_finish(res).get_data()
+                texts[url] = data.decode("utf-8", "replace") if data else ""
+            except GLib.Error as e:
+                texts[url] = None
+                print(f"kuro-browser: list {url}: {e.message}", file=sys.stderr)
+            if len(texts) == len(urls):
+                self._lists_got(texts, force)
+        for u in urls:
+            session.send_and_read_async(Soup.Message.new("GET", u), GLib.PRIORITY_LOW, None, got, u)
+        return GLib.SOURCE_REMOVE
+
+    def _lists_got(self, texts, loud):
+        good = [t for t in texts.values() if t and "[Adblock" in t[:200]]
+        if not good:
+            self._lists_busy = False
+            if loud:
+                self.toast_soon("Couldn't fetch the blocking lists (offline?). Trying again later")
+            return
+
+        def work():
+            rules, doms = [], set()
+            for t in good:
+                r, d = kuro_adblock.convert(t)
+                rules += r
+                doms |= set(d)
+            os.makedirs(self.lists_dir(), exist_ok=True)
+            write_json(os.path.join(self.lists_dir(), "converted.json"),
+                       {"rules": rules, "domains": sorted(doms), "updated": time.time()})
+            GLib.idle_add(done, len(rules))
+
+        def done(n):
+            self._lists_busy = False
+            self.lists_count = n
+            self.compile_filters(then=lambda: loud and self.toast_soon(f"🛡 Blocking lists ready: {n:,} rules"))
+            return GLib.SOURCE_REMOVE
+        threading.Thread(target=work, daemon=True).start()
+
+    def lists_status(self):
+        meta = os.path.join(self.lists_dir(), "converted.json")
+        if not self.conf["strong_blocking"]:
+            return "built-in list only"
+        if not os.path.exists(meta):
+            return "built-in list (EasyList + EasyPrivacy still downloading)"
+        days = int((time.time() - os.path.getmtime(meta)) // 86400)
+        n = getattr(self, "lists_count", None)
+        if n is None:
+            n = self.lists_count = len(self._list_rules()[0])
+        return f"EasyList + EasyPrivacy, {n:,} rules, updated {'today' if days == 0 else f'{days} d ago'}"
+
+    def _bar_message(self, _ucm, value, space):
         try:
             msg = json.loads(value.to_string())
         except (TypeError, ValueError):
             return
         if self.win and isinstance(msg, dict):
+            msg["space"] = space
             self.win.on_page_message(msg)
 
     # -- kuro:// pages
@@ -2364,12 +5072,12 @@ class KuroBrowser(Adw.Application):
 
         def finished(d):
             path = d.get_destination() or ""
-            if self.win and path and os.path.exists(path):
-                t = Adw.Toast(title=GLib.markup_escape_text(f"Downloaded {os.path.basename(path)}"),
-                              button_label="Open", timeout=6)
-                t.connect("button-clicked", lambda *_: Gtk.FileLauncher.new(Gio.File.new_for_path(path))
-                          .launch(self.win, None, None))
-                self.win.toasts.add_toast(t)
+            if not (self.win and path and os.path.exists(path)):
+                return
+            if self.conf["sort_downloads"]:
+                self.sort_download(path, d.get_web_view())
+            else:
+                self.download_toast(path, None)
 
         def failed(d, err):
             if self.win and not err.matches(WebKit.download_error_quark(), WebKit.DownloadError.CANCELLED_BY_USER):
@@ -2377,6 +5085,51 @@ class KuroBrowser(Adw.Application):
         dl.connect("decide-destination", dest)
         dl.connect("finished", finished)
         dl.connect("failed", failed)
+
+    def sort_download(self, path, view):
+        """File a finished download with the Downloads organiser now (hint: the module of the tab's folder)."""
+        tool = os.environ.get("KURO_TIDY") or os.path.join(ROOT, "bin", "bapirlo-tidy")
+        if not os.access(tool, os.X_OK):
+            self.download_toast(path, None)
+            return
+        tab = next((t for sp in self.spaces for t in sp.tabs if t.view is view), None)
+        hint = ""
+        if tab is not None:
+            f = next((f for f in tab.space.folders if f["id"] == tab.folder), None)
+            m = re.search(r"(?i)CS\s?(\d{4})", (f or {}).get("name", "") + " " + tab.title())
+            hint = "CS" + m.group(1) if m else ""
+        try:
+            p = Gio.Subprocess.new([tool, "--file", path] + (["--module", hint] if hint else []),
+                                   Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+        except GLib.Error:
+            self.download_toast(path, None)
+            return
+
+        def done(proc, res):
+            try:
+                _ok, out, _err = proc.communicate_utf8_finish(res)
+                r = json.loads(out or "{}")
+            except (GLib.Error, ValueError):
+                r = {}
+            if r.get("ok") and r.get("to") and os.path.exists(r["to"]):
+                self.download_toast(r["to"], r.get("folder"))
+            else:
+                self.download_toast(path, None)
+        p.communicate_utf8_async(None, None, done)
+
+    def download_toast(self, path, folder):
+        if not self.win:
+            return
+        name = os.path.basename(path)
+        where = folder.removeprefix("Documents/").removeprefix("Lessons/") if folder else ""
+        t = Adw.Toast(title=GLib.markup_escape_text(f"Downloaded {name}" + (f" → {where}" if where else "")),
+                      button_label="Show" if folder else "Open", timeout=7)
+        f = Gio.File.new_for_path(path)
+        if folder:
+            t.connect("button-clicked", lambda *_: Gtk.FileLauncher.new(f).open_containing_folder(self.win, None, None))
+        else:
+            t.connect("button-clicked", lambda *_: Gtk.FileLauncher.new(f).launch(self.win, None, None))
+        self.win.toasts.add_toast(t)
 
     # -- session
     def session_path(self):
@@ -2394,9 +5147,16 @@ class KuroBrowser(Adw.Application):
             sp = by_id.get(sd.get("id"))
             if not sp or sp.private:
                 continue
+            for fd in sd.get("folders", []):
+                if isinstance(fd, dict) and isinstance(fd.get("id"), str):
+                    sp.folders.append({"id": fd["id"], "name": str(fd.get("name", "Folder"))[:40],
+                                       "color": fd.get("color") if re.match(r"^#[0-9a-fA-F]{6}$",
+                                                                            str(fd.get("color", ""))) else
+                                       FOLDER_COLOURS[0], "open": bool(fd.get("open", True))})
             for td in sd.get("tabs", []):
                 if td.get("url"):
                     t = Tab(self.win, sp, url=td["url"], title=td.get("title"), pinned=bool(td.get("pinned")))
+                    t.folder = td.get("folder") if isinstance(td.get("folder"), str) else None
                     sp.tabs.append(t)
             sp.tabs.sort(key=lambda t: not t.pinned)
             a = sd.get("active", 0)
@@ -2424,10 +5184,12 @@ class KuroBrowser(Adw.Application):
         for sp in self.spaces:
             if sp.private:
                 continue
-            tabs = [{"url": t.uri(), "title": t.title(), "pinned": t.pinned} for t in sp.tabs
-                    if t.uri() and not t.uri().startswith("kuro://blocked")]   # uri() is the parked url if any
-            active = sp.tabs.index(sp.current) if sp.current in sp.tabs else 0
-            out["spaces"].append({"id": sp.id, "tabs": tabs, "active": active})
+            kept = [t for t in sp.tabs if t.uri() and not t.uri().startswith("kuro://blocked")]
+            tabs = [{"url": t.uri(), "title": t.title(), "pinned": t.pinned, **({"folder": t.folder} if t.folder
+                                                                                   else {})}
+                    for t in kept]                                      # uri() is the parked url if any
+            active = kept.index(sp.current) if sp.current in kept else 0
+            out["spaces"].append({"id": sp.id, "tabs": tabs, "active": active, "folders": sp.folders})
         try:
             write_json(self.session_path(), out)
         except OSError as e:
