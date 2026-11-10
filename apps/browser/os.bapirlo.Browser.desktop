@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=Kuro Browser
+GenericName=Web Browser
+Comment=Kuro OS's own browser: tabs down the side, Spaces, tracker blocking, split view, picture-in-picture, focus-aware
+Exec=@REPO@/apps/browser/kuro-browser %U
+Icon=kuro-browser
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+Keywords=web;internet;browser;www;arc;
+StartupWMClass=os.bapirlo.Browser
+StartupNotify=true
+Actions=new-tab;
+
+[Desktop Action new-tab]
+Name=New tab
+Exec=@REPO@/apps/browser/kuro-browser kuro://newtab

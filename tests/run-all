@@ -10,4 +10,5 @@ t gjs -m tests/cc-sys-test.js
 t bash tests/lock-test.sh
 t python3 tests/doctor.py
 t python3 tests/preflight-after.py
+t python3 tests/browser-unit.py
 exit $fail

@@ -1,0 +1,1022 @@
+[
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*doubleclick\\.net[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*googlesyndication\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*google-analytics\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*googletagmanager\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*googleadservices\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*adservice\\.google\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*pagead2\\.googlesyndication\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*analytics\\.google\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*connect\\.facebook\\.net[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*facebook\\.com/tr"
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*scorecardresearch\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*quantserve\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*quantcount\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*hotjar\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*hotjar\\.io[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*criteo\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*criteo\\.net[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*taboola\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*outbrain\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*amazon-adsystem\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*adnxs\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*rubiconproject\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*pubmatic\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*openx\\.net[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*casalemedia\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*moatads\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*adsrvr\\.org[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*bat\\.bing\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*ads\\.linkedin\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*px\\.ads\\.linkedin\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*analytics\\.tiktok\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*ads\\.tiktok\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*analytics\\.twitter\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*ads-twitter\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*static\\.ads-twitter\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*cdn\\.segment\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*api\\.segment\\.io[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*mixpanel\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*api-js\\.mixpanel\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*fullstory\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*mouseflow\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*crazyegg\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*clarity\\.ms[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*bam\\.nr-data\\.net[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*js-agent\\.newrelic\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*chartbeat\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*chartbeat\\.net[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*parsely\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*pixel\\.wp\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*stats\\.wp\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*yieldmo\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*sharethrough\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*teads\\.tv[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*smartadserver\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*adform\\.net[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*bidswitch\\.net[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*3lift\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*indexww\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*contextweb\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*media\\.net[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*lijit\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*sovrn\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*gumgum\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*zemanta\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*mgid\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*revcontent\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*doubleverify\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*adsafeprotected\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*branch\\.io[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*app-measurement\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*iadsdk\\.apple\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*ads\\.yahoo\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*analytics\\.yahoo\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*sp\\.analytics\\.yahoo\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*tremorhub\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*spotxchange\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*serving-sys\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*everesttech\\.net[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*demdex\\.net[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*omtrdc\\.net[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*2o7\\.net[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*krxd\\.net[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*bluekai\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*exelator\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*agkn\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*rlcdn\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*tapad\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*crwdcntrl\\.net[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*adroll\\.com[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*hs-analytics\\.net[/:?]",
+"load-type": [
+"third-party"
+]
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*hubspot\\.net/analytics"
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*optimizely\\.com/js/geo"
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": "^https?://([a-z0-9-]+\\.)*onesignal\\.com/sdks/OneSignalSDKWorker"
+},
+"action": {
+"type": "block"
+}
+},
+{
+"trigger": {
+"url-filter": ".*"
+},
+"action": {
+"type": "css-display-none",
+"selector": "ins.adsbygoogle, .adsbygoogle, [id^='google_ads_iframe'], [id^='div-gpt-ad'], .trc_related_container, .OUTBRAIN, [data-google-query-id]"
+}
+}
+]
