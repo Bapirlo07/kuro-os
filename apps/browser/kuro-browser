@@ -15,6 +15,11 @@
             Kuro Desk keeps on top of everything; close it to put the video back.
   Focus     during a Kuro Bar focus block only your focus sites open (menu → Focus sites…); other tabs wait
             behind a "blocked" card and come back when the block ends. The new-tab page shows your Lectern day.
+  Top bar   your wallpaper (blurred) behind it, tinted with each site's own colour; an ember loading line; an ink
+            slash when you switch tabs; the padlock snaps shut on secure pages; the shield counts trackers it
+            stopped; a red line breathes while a focus block runs (with minutes left); the bar slides away while
+            you scroll down. The K button opens Kuro: your Lectern day and every Kuro app. Menu → Top bar to switch
+            the wallpaper, colours or hiding off. All motion follows GNOME's "Animations" switch.
 
   Keys: Ctrl+T new tab · Ctrl+W close · Ctrl+Shift+T reopen · Ctrl+L address · Ctrl+R reload · Alt+←/→ back/fwd
         Ctrl+Tab / Ctrl+Shift+Tab next/prev tab · Ctrl+1…9 tab N · Alt+1…9 Space N · Ctrl+F find · Ctrl+±/0 zoom
@@ -25,6 +30,7 @@ Files: ~/.config/kuro-browser/config.json (settings), ~/.local/share/kuro-browse
 """
 import html
 import json
+import math
 import os
 import re
 import sqlite3
@@ -37,7 +43,11 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("WebKit", "6.0")
-from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango, WebKit  # noqa: E402
+gi.require_version("JavaScriptCore", "6.0")
+gi.require_version("Gsk", "4.0")
+gi.require_version("Graphene", "1.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Graphene, Gsk, Gtk, Pango, WebKit  # noqa: E402
 
 APP_ID = "os.bapirlo.Browser"
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -63,6 +73,9 @@ DEFAULTS = {
         {"id": "study", "name": "Study", "icon": "📚"},
         {"id": "private", "name": "Private", "icon": "🕶", "private": True},
     ],
+    "bar_wallpaper": True,       # top bar: your wallpaper, blurred, behind it
+    "bar_tint": True,            # top bar: tinted with each site's colour
+    "bar_autohide": True,        # top bar: slides away while you scroll down a page
 }
 
 # --------------------------------------------------------------------------------------------- pure helpers
@@ -181,6 +194,119 @@ def write_json(path, data):
     os.replace(tmp, path)
 
 
+def vivid(r, g, b):
+    """Is this colour worth tinting the top bar with (not near white, black or grey)?"""
+    hi, lo = max(r, g, b), min(r, g, b)
+    return hi > 0.2 and lo < 0.94 and hi - lo > 0.16
+
+
+def icon_colour(data, width, height, stride):
+    """The brand colour of a site icon (RGBA, 8 bits, straight alpha): the average of its opaque, coloured
+    pixels, weighted by how colourful each one is. None if the icon is grey, white or see-through."""
+    r = g = b = wsum = 0.0
+    step = max(1, int(math.sqrt(width * height / 1024)))
+    for y in range(0, height, step):
+        row = y * stride
+        for x in range(0, width, step):
+            i = row + x * 4
+            pr, pg, pb, pa = data[i] / 255, data[i + 1] / 255, data[i + 2] / 255, data[i + 3] / 255
+            if pa < 0.6:
+                continue
+            w = max(pr, pg, pb) - min(pr, pg, pb)
+            if w < 0.12:
+                continue
+            r, g, b, wsum = r + pr * w, g + pg * w, b + pb * w, wsum + w
+    if wsum < 0.5:
+        return None
+    col = (r / wsum, g / wsum, b / wsum)
+    return col if vivid(*col) else None
+
+
+SECOND_LEVEL = {"co", "ac", "gov", "org", "com", "net", "edu", "ne", "or", "nhs", "sch", "ltd", "plc"}
+
+
+def site_key(host):
+    """The registrable part of a host, near enough for a first/third-party check: bbc.co.uk, google.com."""
+    parts = (host or "").lower().rstrip(".").split(".")
+    if len(parts) >= 3 and len(parts[-1]) == 2 and parts[-2] in SECOND_LEVEL:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+class TrackerMatch:
+    """Which of a page's resource addresses the blocklist stops: the same rules WebKit's content blocker runs.
+    The page only shows what it asked for in its HTML, so the shield's count is "at least this many"."""
+
+    def __init__(self, rules):
+        self.rules = []
+        for rule in rules:
+            t, a = rule.get("trigger", {}), rule.get("action", {})
+            if a.get("type") != "block" or not isinstance(t.get("url-filter"), str):
+                continue
+            try:
+                rx = re.compile(t["url-filter"], 0 if t.get("url-filter-is-case-sensitive") else re.I)
+            except re.error:
+                continue
+            kinds = t.get("load-type") or []
+            self.rules.append((rx, "third-party" in kinds, "first-party" in kinds,
+                               t.get("if-domain") or None, t.get("unless-domain") or None))
+
+    @staticmethod
+    def _domains(host, pats):
+        for d in pats:
+            d = d.lower()
+            if host == d or (d.startswith("*") and (host == d[1:] or host.endswith("." + d[1:]))):
+                return True
+        return False
+
+    def blocked(self, url, page_host):
+        host = host_of(url)
+        if not host:
+            return False
+        third = site_key(host) != site_key(page_host)
+        for rx, only3, only1, ifd, unless in self.rules:
+            if (only3 and not third) or (only1 and third):
+                continue
+            if (ifd and not self._domains(page_host, ifd)) or (unless and self._domains(page_host, unless)):
+                continue
+            if rx.search(url):
+                return True
+        return False
+
+
+# Runs in Kuro's own script world, which pages can't see or reach: tells the top bar what the page asked to
+# load (for the shield counter) and which way it scrolls (to slide the bar away).
+PAGE_WATCH = r"""(() => {
+  if (window.__kuroWatch) return; window.__kuroWatch = 1;
+  const post = m => { try { window.webkit.messageHandlers.kuroBar.postMessage(JSON.stringify(m)); } catch (e) {} };
+  const seen = new Set();
+  const SEL = 'script[src],img[src],iframe[src],link[href],embed[src],source[src],audio[src],video[src]';
+  let timer = 0;
+  const scan = () => {
+    timer = 0;
+    const urls = [];
+    for (const el of document.querySelectorAll(SEL)) {
+      const u = el.src || el.href;
+      if (u && !seen.has(u) && /^https?:/.test(u)) { seen.add(u); urls.push(u); }
+      if (urls.length >= 400) break;
+    }
+    if (urls.length) post({k: 'res', page: location.href, urls});
+  };
+  scan();
+  new MutationObserver(() => { if (!timer) timer = setTimeout(scan, 500); })
+    .observe(document.documentElement, {childList: true, subtree: true, attributes: true,
+                                        attributeFilter: ['src', 'href']});
+  let lastY = scrollY, sent = '';
+  addEventListener('scroll', () => {
+    const y = scrollY, dir = y > lastY + 6 ? 1 : y < lastY - 6 ? -1 : 0;
+    if (!dir) return;
+    lastY = y;
+    const key = dir + ':' + (y < 80);
+    if (key !== sent) { sent = key; post({k: 'scroll', page: location.href, dir, y: Math.round(y)}); }
+  }, {passive: true});
+})();"""
+
+
 # --------------------------------------------------------------------------------------------- Kuro links
 def ext_settings(uuid, schema_id):
     """Read-only view of a Kuro extension's settings (its schema lives in the extension folder)."""
@@ -209,6 +335,13 @@ class KuroLink(GObject.Object):
             self.bar = None
         self._refresh_study()
         GLib.timeout_add_seconds(300, self._refresh_study)
+        self._last_refresh = time.monotonic()
+
+    def refresh(self):
+        """Fetch the Lectern summary again now (at most every 20 s)."""
+        if time.monotonic() - getattr(self, "_last_refresh", 0) > 20:
+            self._last_refresh = time.monotonic()
+            self._refresh_study()
 
     def focus_on(self):
         if self.forced is not None:
@@ -420,6 +553,9 @@ class Tab:
         self.upgraded = {}       # https url -> the http url it came from
         self.http_ok = set()     # hosts that only work over http
         self.pip = None
+        self.trackers = set()    # what the blocklist stopped on this page (shield counter)
+        self.seen = set()
+        self.icon_key = self.icon_rgb = None
         app = win.app
         self.view = view or WebKit.WebView(network_session=space.session, user_content_manager=app.ucm)
         self.view.set_settings(app.wk_settings)
@@ -434,6 +570,7 @@ class Tab:
         v.connect("notify::favicon", self._changed)
         v.connect("notify::is-loading", self._changed)
         v.connect("notify::is-playing-audio", self._changed)
+        v.connect("notify::theme-color", self._changed)
         v.connect("notify::estimated-load-progress", lambda *_: win.on_progress(self))
         v.connect("decide-policy", self._policy)
         v.connect("create", self._create)
@@ -451,6 +588,26 @@ class Tab:
     # -- state
     def uri(self):
         return self.parked or self.view.get_uri() or self.pending or ""
+
+    def colour(self):
+        """The site's own colour for the top bar: its theme-color, else the main colour of its icon."""
+        v = self.view
+        ok, c = v.get_theme_color()
+        if ok and c.alpha > 0.5 and vivid(c.red, c.green, c.blue):
+            return (c.red, c.green, c.blue)
+        fav = v.get_favicon()
+        if fav is None:
+            return None
+        if fav is not self.icon_key:
+            self.icon_key, self.icon_rgb = fav, None
+            try:
+                d = Gdk.TextureDownloader.new(fav)
+                d.set_format(Gdk.MemoryFormat.R8G8B8A8)
+                data, stride = d.download_bytes()
+                self.icon_rgb = icon_colour(data.get_data(), fav.get_width(), fav.get_height(), stride)
+            except (GLib.Error, TypeError, ValueError):
+                self.icon_rgb = None
+        return self.icon_rgb
 
     def title(self):
         if self.pip:
@@ -503,11 +660,16 @@ class Tab:
         return False
 
     def _load_changed(self, view, event):
+        if event == WebKit.LoadEvent.STARTED and self is self.win.cur:
+            self.win.reveal_bar(True)
         if event == WebKit.LoadEvent.COMMITTED:
             uri = view.get_uri() or ""
             if not uri.startswith("kuro://blocked"):
                 self.parked = None
             self.upgraded = {k: v for k, v in self.upgraded.items() if k == uri}
+            self.trackers, self.seen = set(), set()
+            if self is self.win.cur:
+                self.win.set_shield_count(0)
         elif event == WebKit.LoadEvent.FINISHED and not self.space.private and self.win.app.history:
             self.win.app.history.add(view.get_uri() or "", view.get_title() or "")
         self.win.on_tab_changed(self)
@@ -650,12 +812,343 @@ class PipWindow(Gtk.Window):
         return False
 
 
+# --------------------------------------------------------------------------------------------- top bar look
+def rgba(r, g, b, a=1.0):
+    c = Gdk.RGBA()
+    c.red, c.green, c.blue, c.alpha = r, g, b, a
+    return c
+
+
+def motion_on():
+    s = Gtk.Settings.get_default()
+    return bool(s is None or s.get_property("gtk-enable-animations"))
+
+
+def stops(*pairs):
+    out = []
+    for off, col in pairs:
+        cs = Gsk.ColorStop()
+        cs.offset, cs.color = off, col
+        out.append(cs)
+    return out
+
+
+def rect(x, y, w, h):
+    return Graphene.Rect().init(x, y, w, h)
+
+
+def point(x, y):
+    return Graphene.Point().init(x, y)
+
+
+def replay_css(widget, cls, ms):
+    """Run a CSS animation (a class with an `animation:`) on WIDGET again from the start."""
+    widget.remove_css_class(cls)
+    old = getattr(widget, "_kuro_anim", 0)
+    if old:
+        GLib.source_remove(old)
+
+    def on():
+        widget.add_css_class(cls)
+        widget._kuro_anim = GLib.timeout_add(ms, off)
+        return GLib.SOURCE_REMOVE
+
+    def off():
+        widget.remove_css_class(cls)
+        widget._kuro_anim = 0
+        return GLib.SOURCE_REMOVE
+    widget._kuro_anim = GLib.timeout_add(34, on)   # a frame later, so GTK sees the class come back
+
+
+class BarLook:
+    """What sits behind the top bars: the desktop wallpaper (small, blurred, dimmed so text stays readable) and the
+    current site's colour, which fades from one site to the next."""
+    BLUR = 22
+
+    def __init__(self, win):
+        self.win = win
+        self.views = []
+        self.texture = None
+        self.uri = None
+        self.tint = rgba(0, 0, 0, 0)
+        self._from = self._to = self.tint
+        self.anim = None
+        self.bg = None
+        src = Gio.SettingsSchemaSource.get_default()
+        if src and src.lookup("org.gnome.desktop.background", True):
+            self.bg = Gio.Settings.new("org.gnome.desktop.background")
+            for k in ("picture-uri", "picture-uri-dark"):
+                self.bg.connect(f"changed::{k}", lambda *_: self.load())
+        self.style = Adw.StyleManager.get_default()
+        self.style.connect("notify::dark", lambda *_: (self.load(), self.redraw()))
+
+    def redraw(self):
+        for v in self.views:
+            v.queue_draw()
+
+    def wanted_uri(self):
+        if not self.win.app.conf["bar_wallpaper"]:
+            return None
+        env = os.environ.get("KURO_BROWSER_WALLPAPER")
+        if env is not None:
+            return env or None
+        if not self.bg:
+            return None
+        key = "picture-uri-dark" if self.style.get_dark() else "picture-uri"
+        return self.bg.get_string(key) or self.bg.get_string("picture-uri") or None
+
+    def load(self):
+        """Read the wallpaper in the background, shrunk to 320 px wide (the blur hides the rest)."""
+        uri = self.wanted_uri()
+        if uri == self.uri:
+            return
+        self.uri = uri
+        if not uri or uri.endswith(".xml"):
+            self.texture = None
+            self.redraw()
+            return
+        f = Gio.File.new_for_uri(uri) if "://" in uri else Gio.File.new_for_path(uri)
+
+        def decoded(_src, res, *_):
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_stream_finish(res)
+            except GLib.Error:
+                pb = None
+            if uri != self.uri:
+                return
+            if pb is None:
+                self.texture = None
+            else:
+                fmt = Gdk.MemoryFormat.R8G8B8A8 if pb.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
+                self.texture = Gdk.MemoryTexture.new(pb.get_width(), pb.get_height(), fmt,
+                                                     pb.read_pixel_bytes(), pb.get_rowstride())
+            self.redraw()
+
+        def opened(file, res):
+            try:
+                stream = file.read_finish(res)
+            except GLib.Error:
+                if uri == self.uri:
+                    self.texture = None
+                    self.redraw()
+                return
+            GdkPixbuf.Pixbuf.new_from_stream_at_scale_async(stream, 320, -1, True, None, decoded)
+        f.read_async(GLib.PRIORITY_LOW, None, opened)
+
+    def dim(self):
+        if self.win.space and self.win.space.private:
+            return rgba(0.16, 0.09, 0.22, 0.72)
+        return rgba(0.06, 0.04, 0.05, 0.60) if self.style.get_dark() else rgba(0.97, 0.95, 0.96, 0.66)
+
+    def set_tint(self, rgb):
+        """Fade the bar to the site colour RGB (None: no tint)."""
+        to = rgba(*rgb, 1.0) if rgb else rgba(self._to.red, self._to.green, self._to.blue, 0.0)
+        if (to.red, to.green, to.blue, to.alpha) == (self._to.red, self._to.green, self._to.blue, self._to.alpha):
+            return
+        self._from, self._to = self.tint, to
+        if not self.views or not motion_on():
+            self.tint = to
+            self.redraw()
+            return
+        if self.anim is None:
+            self.anim = Adw.TimedAnimation.new(self.views[0], 0, 1, 450,
+                                               Adw.CallbackAnimationTarget.new(self._step))
+            self.anim.set_easing(Adw.Easing.EASE_OUT_CUBIC)
+        self.anim.reset()
+        self.anim.play()
+
+    def _step(self, t):
+        a, b = self._from, self._to
+        if a.alpha == 0:      # coming from no colour: don't fade through black
+            a = rgba(b.red, b.green, b.blue, 0)
+        if b.alpha == 0:
+            b = rgba(a.red, a.green, a.blue, 0)
+        self.tint = rgba(*(x + (y - x) * t for x, y in ((a.red, b.red), (a.green, b.green), (a.blue, b.blue),
+                                                        (a.alpha, b.alpha))))
+        self.redraw()
+
+
+class BarBackdrop(Gtk.Widget):
+    """Holds one header bar and paints the BarLook behind it. The wallpaper is laid out across the whole window,
+    so the sidebar's bar and the page's bar line up as one picture."""
+
+    def __init__(self, look, child, tinted):
+        super().__init__(css_classes=["kuro-bar"] + ([] if tinted else ["side"]), overflow=Gtk.Overflow.HIDDEN)
+        self.set_layout_manager(Gtk.BinLayout())
+        self.look, self.tinted, self.child = look, tinted, child
+        child.set_parent(self)
+        self.focus_line = Gtk.Box(css_classes=["focus-line"], valign=Gtk.Align.END, height_request=2,
+                                  visible=False, can_target=False)
+        self.focus_line.set_parent(self)
+        look.views.append(self)
+
+    def do_dispose(self):
+        for w in (self.child, self.focus_line):
+            if w is not None and w.get_parent() is self:
+                w.unparent()
+        Gtk.Widget.do_dispose(self)
+
+    def do_snapshot(self, s):
+        w, h = self.get_width(), self.get_height()
+        look = self.look
+        tex = look.texture
+        if tex is not None:
+            root = self.get_root()
+            ok, pt = self.compute_point(root, point(0, 0))
+            rw, rh = max(root.get_width(), 1), max(root.get_height(), 1)
+            tw, th = tex.get_width(), tex.get_height()
+            sc = max(rw / tw, rh / th)
+            pad = look.BLUR * 2
+            s.push_clip(rect(0, 0, w, h))
+            s.push_blur(look.BLUR)
+            s.append_scaled_texture(tex, Gsk.ScalingFilter.LINEAR,
+                                    rect(-(pt.x if ok else 0) - pad, -(pt.y if ok else 0) - pad,
+                                         tw * sc + 2 * pad, th * sc + 2 * pad))
+            s.pop()
+            s.append_color(look.dim(), rect(0, 0, w, h))
+            s.pop()
+        t = look.tint
+        if self.tinted and t.alpha > 0.01 and look.win.app.conf["bar_tint"]:
+            s.append_linear_gradient(rect(0, 0, w, h), point(0, 0), point(w, 0),
+                                     stops((0, rgba(t.red, t.green, t.blue, 0.34 * t.alpha)),
+                                           (0.55, rgba(t.red, t.green, t.blue, 0.16 * t.alpha)),
+                                           (1, rgba(t.red, t.green, t.blue, 0.26 * t.alpha))))
+            s.append_color(rgba(t.red, t.green, t.blue, 0.75 * t.alpha), rect(0, h - 1, w, 1))
+        self.snapshot_child(self.child, s)
+        self.snapshot_child(self.focus_line, s)
+
+
+class EmberLine(Gtk.Widget):
+    """The loading line: a red trail with a glowing spark at its tip. On finish the spark runs to the end and
+    fades out. Draws nothing and runs no timer when nothing loads."""
+
+    def __init__(self):
+        super().__init__(can_target=False, valign=Gtk.Align.START, height_request=12, visible=False)
+        self.owner = None
+        self.active = self.done = False
+        self.target = self.shown = 0.0
+        self.alpha = 1.0
+        self.phase = 0.0
+        self.last = 0
+        self.tick_id = 0
+
+    def update(self, owner, p, loading):
+        if owner is not self.owner:
+            self.owner = owner
+            self._reset(loading, p)
+        elif loading and (not self.active or self.done):
+            self._reset(True, p)
+        elif loading:
+            self.target = max(self.target, min(p, 0.97))
+        elif self.active and not self.done:
+            self.done, self.target = True, 1.0
+        self._kick()
+
+    def _reset(self, loading, p):
+        self.active, self.done = loading, False
+        self.shown, self.target, self.alpha = 0.0, max(min(p, 0.97), 0.08), 1.0
+        self.set_visible(loading)
+
+    def _kick(self):
+        if not self.active:
+            self._stop()
+            return
+        if not motion_on():
+            self.shown = self.target
+            if self.done:
+                self.active = False
+                self.set_visible(False)
+            self.queue_draw()
+            return
+        if not self.tick_id:
+            self.last = 0
+            self.tick_id = self.add_tick_callback(self._tick)
+
+    def _stop(self):
+        if self.tick_id:
+            self.remove_tick_callback(self.tick_id)
+            self.tick_id = 0
+        self.set_visible(False)
+
+    def _tick(self, _w, clock):
+        now = clock.get_frame_time() / 1e6
+        dt = min(max(now - self.last, 0), 0.05) if self.last else 0.016
+        self.last, self.phase = now, now
+        self.shown += (self.target - self.shown) * min(1.0, dt * (10 if self.done else 4))
+        if self.done and self.shown > 0.995:
+            self.alpha -= dt / 0.35
+            if self.alpha <= 0:
+                self.active = False
+                self.tick_id = 0
+                self.set_visible(False)
+                return GLib.SOURCE_REMOVE
+        self.queue_draw()
+        return GLib.SOURCE_CONTINUE
+
+    def do_snapshot(self, s):
+        w = self.get_width()
+        x, a = w * self.shown, max(self.alpha, 0)
+        if x < 1 or a <= 0:
+            return
+        s.append_linear_gradient(rect(0, 0, x, 3), point(0, 0), point(x, 0),
+                                 stops((0, rgba(0.88, 0.11, 0.18, 0)), (0.5, rgba(1, 0.27, 0.33, 0.8 * a)),
+                                       (1, rgba(1, 0.5, 0.42, a))))
+        s.append_linear_gradient(rect(0, 3, x, 5), point(0, 3), point(0, 8),     # soft glow under the trail
+                                 stops((0, rgba(1, 0.27, 0.33, 0.28 * a)), (1, rgba(1, 0.27, 0.33, 0))))
+        r = 9 + 1.8 * math.sin(self.phase * 13) + 0.9 * math.sin(self.phase * 31)
+        s.append_radial_gradient(rect(x - 20, 0, 40, 12), point(x, 1.5), r * 1.4, r, 0, 1,
+                                 stops((0, rgba(1, 0.96, 0.88, a)), (0.18, rgba(1, 0.62, 0.45, 0.95 * a)),
+                                       (0.5, rgba(1, 0.3, 0.33, 0.45 * a)), (1, rgba(1, 0.27, 0.33, 0))))
+
+
+class InkSlash(Gtk.Widget):
+    """A quick red brush slash across the title when you switch tabs; the new title slides in behind it."""
+
+    def __init__(self, title):
+        super().__init__(can_target=False)
+        self.title = title
+        self.p = 1.0
+        self.anim = Adw.TimedAnimation.new(self, 0, 1, 340, Adw.CallbackAnimationTarget.new(self._step))
+        self.anim.set_easing(Adw.Easing.EASE_OUT_CUBIC)
+
+    def play(self):
+        if not motion_on() or not self.get_mapped():
+            return
+        self.anim.reset()
+        self.anim.play()
+
+    def _step(self, v):
+        self.p = v
+        self.title.set_opacity(min(1.0, max(0.0, (v - 0.15) / 0.5)))
+        self.title.set_margin_start(int(round(18 * (1 - v))))
+        self.queue_draw()
+
+    def do_snapshot(self, s):
+        if self.p >= 1:
+            return
+        w, h = self.get_width(), self.get_height()
+        a = 0.95 * (1 - self.p) ** 0.7
+        x = -40 + (w + 80) * self.p
+        s.save()
+        s.translate(point(x, 0))
+        s.transform(Gsk.Transform.new().skew(-26, 0))
+        s.append_linear_gradient(rect(0, 3, 26, h - 6), point(0, 0), point(26, 0),
+                                 stops((0, rgba(1, 0.27, 0.33, 0)), (0.35, rgba(1, 0.27, 0.33, a)),
+                                       (1, rgba(0.88, 0.11, 0.18, a))))
+        s.append_color(rgba(1, 0.55, 0.5, 0.7 * a), rect(-12, 6, 5, h - 12))
+        s.restore()
+
+
 # --------------------------------------------------------------------------------------------- window
 CSS = """
 window.kuro-browser .sidebar-pane { background-color: alpha(@window_bg_color, 0.82); }
 window.kuro-browser.private .sidebar-pane { background-color: alpha(#2a1838, 0.92); }
 .brand { font-family: Bangers, sans-serif; font-size: 15pt; letter-spacing: 1.5px; color: #FF4655; }
-entry.address { border-radius: 999px; padding-left: 12px; min-height: 34px; }
+entry.address { border-radius: 999px; padding-left: 12px; min-height: 34px; margin: 2px 6px;
+                transition: min-height 240ms cubic-bezier(.2,.8,.2,1), margin 240ms cubic-bezier(.2,.8,.2,1),
+                            box-shadow 280ms ease, outline-color 200ms ease; }
+entry.address:focus-within { min-height: 40px; margin: 0 3px; outline-color: transparent;
+                             box-shadow: 0 0 0 2px alpha(#FF4655, .7), 0 0 18px 2px alpha(#FF4655, .30); }
 list.tabs { background: transparent; }
 list.tabs > row.kuro-tab { border-radius: 10px; margin: 1px 6px; }
 list.tabs > row.kuro-tab:selected { background-color: alpha(#E11D2E, 0.20); }
@@ -667,8 +1160,50 @@ button.space { border-radius: 10px; min-width: 36px; font-size: 14pt; padding: 2
 button.space:checked { background-color: alpha(#E11D2E, 0.25); }
 .focus-chip { background-color: #E11D2E; color: white; border-radius: 999px; padding: 2px 10px;
               font-weight: 800; font-size: 8.5pt; }
-progressbar.page-progress trough { min-height: 2px; background: none; }
-progressbar.page-progress progress { min-height: 2px; background-color: #FF4655; }
+.kuro-bar { background-color: @headerbar_bg_color; }
+.kuro-bar.side { background: none; }
+.kuro-bar headerbar { background: none; box-shadow: none; }
+.focus-line { background: linear-gradient(to right, transparent, #FF4655 18%, #FF8A5C 50%, #FF4655 82%, transparent);
+              animation: focus-breathe 3.2s ease-in-out infinite alternate; }
+@keyframes focus-breathe { from { opacity: .2; } to { opacity: 1; } }
+.focus-count { background-color: alpha(#E11D2E, .92); color: white; border-radius: 999px; padding: 2px 10px;
+               font-weight: 800; font-size: 8.5pt; font-feature-settings: "tnum"; margin: 0 4px; }
+image.lock { transition: color 250ms ease; }
+image.lock.insecure { color: #E5A50A; opacity: 1; }
+image.lock.lock-snap { animation: lock-snap 560ms cubic-bezier(.2,.9,.3,1.3); }
+@keyframes lock-snap { 0% { -gtk-icon-transform: scale(.3) rotate(-25deg); opacity: 0; }
+                       55% { -gtk-icon-transform: scale(1.3) rotate(6deg); opacity: 1; }
+                       100% { -gtk-icon-transform: none; } }
+image.lock.lock-shake { animation: lock-shake 520ms ease-in-out; }
+@keyframes lock-shake { 0%, 100% { -gtk-icon-transform: none; }
+                        20% { -gtk-icon-transform: translateX(-3px) rotate(-10deg); }
+                        40% { -gtk-icon-transform: translateX(3px) rotate(10deg); }
+                        60% { -gtk-icon-transform: translateX(-2px) rotate(-6deg); }
+                        80% { -gtk-icon-transform: translateX(2px) rotate(4deg); } }
+button.shield { padding-left: 8px; padding-right: 8px; }
+button.shield .shield-count { font-size: 8pt; font-weight: 800; font-feature-settings: "tnum"; color: white;
+                              background-color: #E11D2E; border-radius: 999px; padding: 0 6px; min-width: 8px; }
+button.shield.shield-ping { animation: shield-ping 650ms ease-out; }
+@keyframes shield-ping { from { box-shadow: 0 0 0 0 alpha(#FF4655, .65); }
+                         to { box-shadow: 0 0 0 10px alpha(#FF4655, 0); } }
+menubutton.kuro-hub > button { padding: 0 9px; }
+label.kuro-k { font-family: Bangers, Impact, sans-serif; font-size: 17pt; color: #FF4655; }
+menubutton.kuro-hub > button:checked label.kuro-k { color: white; }
+menubutton.kuro-hub > button:checked { background-color: #E11D2E; }
+popover.kuro-hub-pop > contents { padding: 16px; border-radius: 18px; }
+.hub-item { animation: hub-in 320ms cubic-bezier(.2,.8,.2,1) backwards; }
+.hub-d1 { animation-delay: 40ms; } .hub-d2 { animation-delay: 80ms; } .hub-d3 { animation-delay: 120ms; }
+.hub-d4 { animation-delay: 160ms; } .hub-d5 { animation-delay: 200ms; }
+@keyframes hub-in { from { opacity: 0; margin-top: 10px; } to { opacity: 1; margin-top: 0; } }
+.hub-title { font-family: Bangers, Impact, sans-serif; font-size: 20pt; letter-spacing: 2px; color: #FF4655; }
+.hub-head { font-size: 8.5pt; font-weight: 800; letter-spacing: 1.5px; opacity: .6; }
+.hub-class { padding: 6px 10px; border-radius: 12px; background-color: alpha(currentColor, .05); }
+.hub-class.now { background-color: alpha(#E11D2E, .16); }
+.hub-class.past { opacity: .5; }
+.hub-chip { padding: 4px 10px; border-radius: 999px; background-color: alpha(currentColor, .07); font-weight: 650; }
+button.hub-app { border-radius: 14px; padding: 8px 2px; min-width: 76px; }
+button.hub-app:hover { background-color: alpha(#E11D2E, .14); }
+button.hub-app label { font-size: 8.5pt; }
 .split-right { border-left: 4px solid alpha(#E11D2E, 0.35); }
 .pip-bar { padding: 4px; background: linear-gradient(alpha(black, 0.55), transparent); }
 popover.suggest listview, popover.suggest list { background: transparent; }
@@ -684,10 +1219,17 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.space = app.spaces[0]
         self.closed = []
         self.ready = False   # Space buttons do nothing until the saved tabs are back
+        self.look = BarLook(self)
+        self.title_tab = None       # the tab the title last showed (ink slash on change)
+        self.lock_key = None
+        self.shield_shown = self.shield_target = 0
+        self.shield_tick = 0
+        self.last_ping = 0.0
+        self.focus_tick = 0
 
         # sidebar
         self.address = Gtk.Entry(css_classes=["address"], placeholder_text="Search or address",
-                                 primary_icon_name="system-search-symbolic", margin_start=8, margin_end=8)
+                                 primary_icon_name="system-search-symbolic", margin_start=2, margin_end=2)
         self.address.connect("activate", self._go)
         self.address.connect("changed", self._suggest)
         ctl = Gtk.EventControllerKey()
@@ -744,7 +1286,7 @@ class BrowserWindow(Adw.ApplicationWindow):
                                     tooltip_text="Focus block: only your focus sites open")
         side_head.pack_end(self.focus_chip)
         side = Adw.ToolbarView(css_classes=["sidebar-pane"])
-        side.add_top_bar(side_head)
+        side.add_top_bar(BarBackdrop(self.look, side_head, tinted=False))
         sbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         sbox.append(self.address)
         sbox.append(scroller)
@@ -761,25 +1303,37 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.back_btn.connect("clicked", lambda *_: self.cur and self.cur.view.go_back())
         self.fwd_btn.connect("clicked", lambda *_: self.cur and self.cur.view.go_forward())
         self.reload_btn.connect("clicked", lambda *_: self.reload())
-        for w in (self.sidebar_btn, self.back_btn, self.fwd_btn, self.reload_btn):
+        self.hub_btn = self._hub_button()
+        for w in (self.hub_btn, self.sidebar_btn, self.back_btn, self.fwd_btn, self.reload_btn):
             head.pack_start(w)
         self.title_lbl = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, css_classes=["heading"])
-        self.lock_icon = Gtk.Image(icon_name="channel-secure-symbolic", css_classes=["dim-label"])
+        self.lock_icon = Gtk.Image(icon_name="channel-secure-symbolic", css_classes=["lock", "dim-label"])
         tbox = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
         tbox.append(self.lock_icon)
         tbox.append(self.title_lbl)
-        head.set_title_widget(tbox)
-        self.shield_btn = Gtk.ToggleButton(icon_name="security-high-symbolic")
+        self.slash = InkSlash(tbox)
+        tover = Gtk.Overlay(child=tbox)
+        tover.add_overlay(self.slash)
+        head.set_title_widget(tover)
+        self.shield_btn = Gtk.ToggleButton(css_classes=["shield"])
+        sb = Gtk.Box(spacing=5)
+        sb.append(Gtk.Image(icon_name="security-high-symbolic"))
+        self.shield_count = Gtk.Label(css_classes=["shield-count"], visible=False)
+        sb.append(self.shield_count)
+        self.shield_btn.set_child(sb)
         self.shield_btn.connect("toggled", self._shield_toggled)
+        self.focus_count = Gtk.Label(css_classes=["focus-count"], visible=False, valign=Gtk.Align.CENTER,
+                                     tooltip_text="Focus block running: only your focus sites open")
         self.split_btn = Gtk.ToggleButton(icon_name="view-dual-symbolic", tooltip_text="Split view (Ctrl+Shift+S)")
         self.split_btn.connect("toggled", lambda b: self.set_split(b.get_active()))
         self.pip_btn = Gtk.Button(icon_name="view-paged-symbolic",
                                   tooltip_text="Picture-in-picture: pop the video out (Ctrl+Shift+P)")
         self.pip_btn.connect("clicked", lambda *_: self.pip())
-        for w in (self.shield_btn, self.split_btn, self.pip_btn):
+        for w in (self.shield_btn, self.split_btn, self.pip_btn, self.focus_count):
             head.pack_end(w)
+        self.bar = BarBackdrop(self.look, head, tinted=True)
 
-        self.progress = Gtk.ProgressBar(css_classes=["page-progress"], valign=Gtk.Align.START, visible=False)
+        self.ember = EmberLine()
         # Every tab's view lives in this box for its whole life and is only shown / hidden: a WebKit view
         # that was taken out of the window crashes the web process when it loads again (found by the selftest).
         self.deck = Gtk.Box(homogeneous=True, hexpand=True, vexpand=True)
@@ -791,15 +1345,18 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.findbar.connect_entry(self.find_entry)
         self.findbar.connect("notify::search-mode-enabled", self._find_mode)
         over = Gtk.Overlay(child=self.deck)
-        over.add_overlay(self.progress)
+        over.add_overlay(self.ember)
         cbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         cbox.append(self.findbar)
         cbox.append(over)
         over.set_vexpand(True)
-        content = Adw.ToolbarView()
-        content.add_top_bar(head)
+        content = self.content = Adw.ToolbarView()
+        content.add_top_bar(self.bar)
         content.set_content(cbox)
         self.toasts = Adw.ToastOverlay(child=content)
+        near_top = Gtk.EventControllerMotion()       # a hidden bar comes back when the pointer reaches the top
+        near_top.connect("motion", lambda _c, _x, y: y < 8 and self.reveal_bar(True))
+        self.toasts.add_controller(near_top)
 
         self.split_view = Adw.OverlaySplitView(sidebar=side, content=self.toasts, min_sidebar_width=230,
                                                max_sidebar_width=300, sidebar_width_fraction=0.2)
@@ -810,6 +1367,7 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.connect("close-request", lambda *_: app.save_session(now=True) or False)
         self._actions()
         app.link.connect("focus-changed", lambda *_: self.on_focus_changed())
+        self.look.load()
 
     # ---------------------------------------------------------------- actions & keys
     def _actions(self):
@@ -856,6 +1414,21 @@ class BrowserWindow(Adw.ApplicationWindow):
             sc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(f"<Alt>{i}"),
                                              Gtk.CallbackAction.new(lambda *_a, i=i: self.nth_space(i) or True)))
         self.add_controller(sc)
+        for key in ("bar_wallpaper", "bar_tint", "bar_autohide"):
+            a = Gio.SimpleAction.new_stateful(key.replace("_", "-"), None,
+                                              GLib.Variant.new_boolean(self.app.conf[key]))
+            a.connect("change-state", self._bar_option, key)
+            self.add_action(a)
+
+    def _bar_option(self, action, value, key):
+        action.set_state(value)
+        self.app.conf[key] = value.get_boolean()
+        self.app.save_config()
+        if key == "bar_wallpaper":
+            self.look.load()
+        elif key == "bar_autohide" and not value.get_boolean():
+            self.reveal_bar(True)
+        self.look.redraw()
 
     def _menu_button(self):
         menu = Gio.Menu()
@@ -863,8 +1436,125 @@ class BrowserWindow(Adw.ApplicationWindow):
         menu.append("Focus sites…", "win.focus-sites")
         menu.append("Open downloads", "win.downloads")
         menu.append("Clear the Private space", "win.clear-private")
+        bar = Gio.Menu()
+        bar.append("Wallpaper behind the bar", "win.bar-wallpaper")
+        bar.append("Site colours", "win.bar-tint")
+        bar.append("Hide while scrolling down", "win.bar-autohide")
+        menu.append_submenu("Top bar", bar)
         return Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, css_classes=["flat"],
                               direction=Gtk.ArrowType.UP, tooltip_text="Menu")
+
+    # ---------------------------------------------------------------- Kuro hub
+    def _hub_button(self):
+        self.hub_pop = Gtk.Popover(css_classes=["kuro-hub-pop"])
+        self.hub_pop.connect("show", lambda *_: self._fill_hub())
+        btn = Gtk.MenuButton(css_classes=["flat", "kuro-hub"], popover=self.hub_pop,
+                             tooltip_text="Kuro: your Lectern day and all the Kuro apps")
+        btn.set_child(Gtk.Label(label="K", css_classes=["kuro-k"]))
+        return btn
+
+    @staticmethod
+    def hub_apps():
+        """The Kuro apps to offer: Lectern first, then every os.bapirlo.* app (not this browser)."""
+        apps = []
+        for ai in Gio.AppInfo.get_all():
+            aid = ai.get_id() or ""
+            if (aid.startswith("os.bapirlo.") or aid == "lectern.desktop") and aid != APP_ID + ".desktop" \
+                    and ai.should_show():
+                apps.append(ai)
+        return sorted(apps, key=lambda a: (a.get_id() != "lectern.desktop", a.get_display_name().lower()))
+
+    def _launch(self, ai):
+        self.hub_pop.popdown()
+        try:
+            ai.launch([], self.get_display().get_app_launch_context())
+        except GLib.Error as e:
+            self.toast(f"Couldn't open {ai.get_display_name()}: {e.message}")
+
+    def _fill_hub(self):
+        self.app.link.refresh()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, width_request=360)
+        n = 0
+
+        def add(w):
+            nonlocal n
+            w.add_css_class("hub-item")
+            if n:
+                w.add_css_class(f"hub-d{min(n, 5)}")
+            n += 1
+            box.append(w)
+
+        st = self.app.link.study or {}
+        head = Gtk.Box(spacing=10)
+        head.append(Gtk.Label(label="KURO", css_classes=["hub-title"]))
+        sub = time.strftime("%A %H:%M") + (f" · week {st['week']}" if isinstance(st.get("week"), int) else "")
+        head.append(Gtk.Label(label=sub, css_classes=["dim-label"], hexpand=True, xalign=1, valign=Gtk.Align.CENTER))
+        add(head)
+
+        lectern = next((a for a in self.hub_apps() if a.get_id() == "lectern.desktop"), None)
+        if st:
+            add(Gtk.Label(label="TODAY", xalign=0, css_classes=["hub-head"]))
+            now = time.time()
+            classes = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            for c in (st.get("classes") or [])[:5]:
+                row = Gtk.Box(spacing=10, css_classes=["hub-class"])
+                start, end = c.get("start") or 0, c.get("end") or 0
+                if start <= now < end:
+                    row.add_css_class("now")
+                elif end and end <= now:
+                    row.add_css_class("past")
+                col = c.get("color") if re.match(r"^#[0-9a-fA-F]{3,8}$", str(c.get("color", ""))) else "#E11D2E"
+                dot = Gtk.Label(use_markup=True, label=f"<span foreground='{col}'>●</span>")
+                row.append(dot)
+                txt = GLib.markup_escape_text(f"{c.get('code', '')} {c.get('type', '')}".strip())
+                where = GLib.markup_escape_text(f"{c.get('time', '')} · {c.get('location', '')}")
+                row.append(Gtk.Label(use_markup=True, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                                     label=f"<b>{txt}</b>\n<small>{where}</small>"))
+                if start <= now < end:
+                    row.append(Gtk.Label(label="NOW", css_classes=["focus-chip"], valign=Gtk.Align.CENTER))
+                classes.append(row)
+            if not st.get("classes"):
+                nxt = st.get("next") or {}
+                nx = f" Next: {nxt.get('code', '')} {nxt.get('day', '')} {nxt.get('time', '')}".rstrip() if nxt else ""
+                classes.append(Gtk.Label(label="No classes today." + nx, xalign=0, wrap=True,
+                                         css_classes=["dim-label"]))
+            add(classes)
+            chips = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3, row_spacing=6,
+                                column_spacing=6, homogeneous=False)
+            if st.get("cardsDue"):
+                chips.append(Gtk.Label(label=f"🃏 {int(st['cardsDue'])} cards due", css_classes=["hub-chip"]))
+            for d in (st.get("deadlines") or [])[:2]:
+                days = d.get("days", 0)
+                when = "today" if days == 0 else "tomorrow" if days == 1 else f"in {days} days"
+                chips.append(Gtk.Label(label=f"⏳ {d.get('code', '')} {when}", css_classes=["hub-chip"],
+                                       tooltip_text=d.get("title", "")))
+            if chips.get_first_child() is not None:
+                add(chips)
+            if lectern:
+                b = Gtk.Button(label="Open Lectern", css_classes=["pill", "suggested-action"])
+                b.connect("clicked", lambda *_: self._launch(lectern))
+                add(b)
+
+        apps = self.hub_apps()
+        if apps:
+            add(Gtk.Label(label="KURO APPS", xalign=0, css_classes=["hub-head"]))
+            grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=4,
+                               min_children_per_line=4, homogeneous=True, row_spacing=4, column_spacing=4)
+            for ai in apps:
+                b = Gtk.Button(css_classes=["flat", "hub-app"], tooltip_text=ai.get_description() or "")
+                v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                icon = ai.get_icon()
+                v.append(Gtk.Image(gicon=icon, pixel_size=32) if icon else
+                         Gtk.Image(icon_name="application-x-executable", pixel_size=32))
+                name = ai.get_display_name().removeprefix("Kuro ")
+                v.append(Gtk.Label(label=name, ellipsize=Pango.EllipsizeMode.END, max_width_chars=10))
+                b.set_child(v)
+                b.connect("clicked", lambda _b, ai=ai: self._launch(ai))
+                grid.append(b)
+            scroll = Gtk.ScrolledWindow(child=grid, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                        propagate_natural_height=True, max_content_height=300)
+            add(scroll)
+        self.hub_pop.set_child(box)
 
     # ---------------------------------------------------------------- tabs
     def add_tab(self, space, url=None, title=None, pinned=False, view=None, after=None, select=True):
@@ -1127,10 +1817,18 @@ class BrowserWindow(Adw.ApplicationWindow):
         if tab is not self.cur:
             return
         title = tab.title()
+        switched = tab is not self.title_tab
+        self.title_tab = tab
         self.title_lbl.set_text(title)
         self.set_title(f"{title} — Kuro Browser")
         uri = tab.view.get_uri() or ""
-        self.lock_icon.set_visible(uri.startswith("https://"))
+        self._sync_lock(tab, uri)
+        if switched:
+            self.slash.play()
+            self.reveal_bar(True)
+            self.set_shield_count(len(tab.trackers), ping=False)
+        self.look.set_tint(tab.colour() if uri.startswith(("http://", "https://"))
+                           else (0.88, 0.11, 0.18) if uri.startswith("kuro://") else None)
         self.back_btn.set_sensitive(tab.view.can_go_back())
         self.fwd_btn.set_sensitive(tab.view.can_go_forward())
         self.reload_btn.set_icon_name("process-stop-symbolic" if tab.view.is_loading() else
@@ -1141,8 +1839,7 @@ class BrowserWindow(Adw.ApplicationWindow):
         self._shield_sync = True
         self.shield_btn.set_active(web and not site_match(host, self.app.conf["shield_off"]))
         self._shield_sync = False
-        self.shield_btn.set_tooltip_text(f"Tracker & ad blocking on {host or 'this site'}: "
-                                         f"{'on' if self.shield_btn.get_active() else 'off'} (click to switch)")
+        self._shield_tooltip()
         self.update_address()
         self.on_progress(tab)
 
@@ -1157,18 +1854,105 @@ class BrowserWindow(Adw.ApplicationWindow):
         if tab is not self.cur:
             return
         p = tab.view.get_estimated_load_progress()
-        loading = tab.view.is_loading() and p < 1.0
-        self.progress.set_visible(loading)
-        self.progress.set_fraction(p)
+        self.ember.update(tab, p, tab.view.is_loading() and p < 1.0)
+
+    def _sync_lock(self, tab, uri):
+        """Padlock: shut (and snapping shut) on https, open and shaking on plain http, gone on Kuro pages."""
+        state = "secure" if uri.startswith("https://") else "open" if uri.startswith("http://") else None
+        img = self.lock_icon
+        img.set_visible(state is not None)
+        key = (tab, state, host_of(uri))
+        if state is None or key == self.lock_key:
+            self.lock_key = key
+            return
+        self.lock_key = key
+        img.set_from_icon_name("channel-secure-symbolic" if state == "secure" else "channel-insecure-symbolic")
+        img.set_tooltip_text("Secure connection" if state == "secure" else "Not secure: this page isn't encrypted")
+        if state == "secure":
+            img.remove_css_class("insecure")
+            img.add_css_class("dim-label")
+        else:
+            img.add_css_class("insecure")
+            img.remove_css_class("dim-label")
+        if motion_on():
+            img.remove_css_class("lock-snap" if state == "open" else "lock-shake")
+            replay_css(img, "lock-snap" if state == "secure" else "lock-shake", 620)
+
+    def _shield_tooltip(self):
+        host = host_of(self.cur.view.get_uri() or "") if self.cur else ""
+        on = self.shield_btn.get_active()
+        n = self.shield_target
+        stopped = f"\n{n} tracker{'s' if n != 1 else ''} stopped on this page (at least)" if on and n else ""
+        self.shield_btn.set_tooltip_text(f"Tracker & ad blocking on {host or 'this site'}: "
+                                         f"{'on' if on else 'off'} (click to switch){stopped}")
+
+    def set_shield_count(self, n, ping=True):
+        """Show N on the shield, counting up to it; a small ripple when it goes up."""
+        up = n > self.shield_target
+        self.shield_target = n
+        if n < self.shield_shown or not motion_on():
+            self.shield_shown = n
+        self._shield_label()
+        if self.shield_shown != n and not self.shield_tick:
+            self.shield_tick = GLib.timeout_add(45, self._shield_step)
+        now = time.monotonic()
+        if ping and up and motion_on() and now - self.last_ping > 0.5 and self.shield_btn.get_mapped():
+            self.last_ping = now
+            replay_css(self.shield_btn, "shield-ping", 700)
+        self._shield_tooltip()
+
+    def _shield_step(self):
+        gap = self.shield_target - self.shield_shown
+        if gap <= 0:
+            self.shield_shown = self.shield_target
+            self.shield_tick = 0
+            self._shield_label()
+            return GLib.SOURCE_REMOVE
+        self.shield_shown += max(1, gap // 3)
+        self._shield_label()
+        return GLib.SOURCE_CONTINUE
+
+    def _shield_label(self):
+        n = self.shield_shown
+        self.shield_count.set_text(str(n) if n < 1000 else "999+")
+        self.shield_count.set_visible(n > 0 and self.shield_btn.get_active())
+
+    def on_page_message(self, msg):
+        """From PAGE_WATCH (Kuro's own script world): what a page asked to load, and its scrolling."""
+        page = msg.get("page") or ""
+        tabs = [t for sp in self.app.spaces for t in sp.tabs if (t.view.get_uri() or "") == page]
+        if msg.get("k") == "res":
+            host = host_of(page)
+            on = self.app.conf["block_trackers"] and not site_match(host, self.app.conf["shield_off"])
+            match = self.app.trackers
+            for t in tabs:
+                new = [u for u in msg.get("urls", [])[:400] if isinstance(u, str) and u not in t.seen]
+                t.seen.update(new)
+                if on and match:
+                    t.trackers.update(u for u in new if match.blocked(u, host))
+                if t is self.cur:
+                    self.set_shield_count(len(t.trackers))
+        elif msg.get("k") == "scroll" and self.cur in tabs and self.app.conf["bar_autohide"]:
+            down, y = msg.get("dir") == 1, msg.get("y", 0)
+            if down and isinstance(y, (int, float)) and y > 80:
+                self.reveal_bar(False)
+            else:
+                self.reveal_bar(True)
+
+    def reveal_bar(self, show):
+        if not show and self.findbar.get_search_mode():
+            return
+        if self.content.get_reveal_top_bars() != show:
+            self.content.set_reveal_top_bars(show)
 
     def _fullscreen(self, *_):
         fs = self.is_fullscreen()
         self.split_view.set_show_sidebar(not fs and self.sidebar_btn.get_active())
-        for bar in (self.toasts.get_child(),):
-            bar.set_reveal_top_bars(not fs)
+        self.reveal_bar(not fs)
 
     def focus_address(self):
         self.split_view.set_show_sidebar(True)
+        self.reveal_bar(True)
         self.address.grab_focus()
 
     def reload(self):
@@ -1237,6 +2021,7 @@ class BrowserWindow(Adw.ApplicationWindow):
 
     # ---------------------------------------------------------------- find
     def find(self):
+        self.reveal_bar(True)
         self.findbar.set_search_mode(True)
         self.find_entry.grab_focus()
 
@@ -1272,6 +2057,13 @@ class BrowserWindow(Adw.ApplicationWindow):
     def on_focus_changed(self):
         on = self.app.link.focus_on() and self.app.conf["focus_block_sites"]
         self.focus_chip.set_visible(on)
+        self.bar.focus_line.set_visible(self.app.link.focus_on())
+        running = self._focus_count()
+        if running and not self.focus_tick:
+            self.focus_tick = GLib.timeout_add_seconds(15, self._focus_timer)
+        elif not running and self.focus_tick:
+            GLib.source_remove(self.focus_tick)
+            self.focus_tick = 0
         for sp in self.app.spaces:
             for t in sp.tabs:
                 if on and t.pending is None and not t.parked:
@@ -1284,6 +2076,24 @@ class BrowserWindow(Adw.ApplicationWindow):
                     GLib.idle_add(self._give_back, t, url)
                 elif (t.view.get_uri() or "").startswith(NEWTAB):
                     t.view.reload()
+
+    def _focus_count(self):
+        """The top bar's focus chip: minutes left in the block. True while a block runs."""
+        if not self.app.link.focus_on():
+            self.focus_count.set_visible(False)
+            return False
+        end = self.app.link.focus_end()
+        left = end - time.time() if end else 0
+        self.focus_count.set_text("🔒 FOCUS" if not end else "🔒 <1 min" if left < 60 else
+                                  f"🔒 {int(left // 60)} min")
+        self.focus_count.set_visible(True)
+        return True
+
+    def _focus_timer(self):
+        if self._focus_count():
+            return GLib.SOURCE_CONTINUE
+        self.focus_tick = 0
+        return GLib.SOURCE_REMOVE
 
     def _give_back(self, tab, url):
         """After a focus block: back to the page the tab was on (history back keeps its scroll place)."""
@@ -1430,6 +2240,12 @@ class KuroBrowser(Adw.Application):
         s.set_enable_media_stream(True)
         s.set_enable_encrypted_media(False)
         self.ucm = WebKit.UserContentManager()
+        self.trackers = None
+        self.ucm.register_script_message_handler("kuroBar", "kuro")
+        self.ucm.connect("script-message-received::kuroBar", self._bar_message)
+        self.ucm.add_script(WebKit.UserScript.new_for_world(
+            PAGE_WATCH, WebKit.UserContentInjectedFrames.TOP_FRAME, WebKit.UserScriptInjectionTime.END, "kuro",
+            None, None))
         self.filters_ready = False
         self.compile_filters()
         self.spaces = [Space(self, d) for d in self.conf["spaces"] if isinstance(d, dict) and d.get("id")]
@@ -1479,6 +2295,7 @@ class KuroBrowser(Adw.Application):
                 rules += data if isinstance(data, list) else []
             except (OSError, ValueError) as e:
                 print(f"kuro-browser: skipping blocklist {path}: {e}", file=sys.stderr)
+        self.trackers = TrackerMatch(rules)
         rules = shield_rules(rules, self.conf["shield_off"])
         store = WebKit.UserContentFilterStore.new(os.path.join(CACHE_DIR, "filters"))
         data = GLib.Bytes.new(json.dumps(rules).encode())
@@ -1494,6 +2311,14 @@ class KuroBrowser(Adw.Application):
             if then:
                 then()
         store.save("kuro", data, None, saved)
+
+    def _bar_message(self, _ucm, value):
+        try:
+            msg = json.loads(value.to_string())
+        except (TypeError, ValueError):
+            return
+        if self.win and isinstance(msg, dict):
+            self.win.on_page_message(msg)
 
     # -- kuro:// pages
     def on_kuro(self, req):
