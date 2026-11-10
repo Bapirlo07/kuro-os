@@ -20,6 +20,7 @@ for y in range(h):
     for x in range(w):
         px += bytes((40 + x * 200 // w, 20 + y * 60 // h, 90 + (w - x) * 140 // w))
 open(sys.argv[1], "wb").write(b"P6 %d %d 255\n" % (w, h) + px)
+open(sys.argv[1].replace("wall.ppm", "wall2.ppm"), "wb").write(b"P6 %d %d 255\n" % (w, h) + bytes(px[::-1]))
 PY
 mkdir -p "$T/data/applications"
 for id in os.bapirlo.TestApp lectern; do

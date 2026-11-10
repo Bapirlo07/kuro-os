@@ -113,6 +113,15 @@ eq(ch[0], (0, "Title"), "speech: heading first")
 eq(all(i != 1 for i, _ in ch), True, "speech: code skipped")
 eq(all(len(t) <= 400 for _, t in ch) and len(ch) >= 3, True, "speech: long paragraph cut at sentence ends")
 
+# round 2, batch 3
+eq((kb.safe_selector("div.ad > span"), kb.safe_selector("a{}b"), kb.safe_selector("x;@import url(e)"),
+    kb.safe_selector("#\\31 23")), ("div.ad > span", None, None, "#\\31 23"), "zap selectors: no breaking out")
+eq(kb.site_patterns("www.bbc.co.uk"), ["*://bbc.co.uk/*", "*://*.bbc.co.uk/*"], "site patterns")
+eq((kb.hex_rgb("#FF0000"), kb.hex_rgb("nope")), ((1.0, 0.0, 0.0), (0.88, 0.11, 0.18)), "hex colours")
+eq("--acc:#3B82F6" in kb.page("t", "b", "#3B82F6") and "--acc:</style>" not in kb.page("t", "b", "</style>"), True,
+   "Kuro pages take the Space colour, and only a real colour")
+eq(kb.SPACE_ACCENTS, {"personal": "#E11D2E", "study": "#3B82F6", "private": "#8B5CF6"}, "Space colours")
+
 from gi.repository import GLib, WebKit  # noqa: E402
 
 loop = GLib.MainLoop()

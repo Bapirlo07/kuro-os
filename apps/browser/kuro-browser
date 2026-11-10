@@ -81,6 +81,10 @@ DEFAULTS = {
     "sort_downloads": True,      # file finished downloads with bapirlo-tidy (Lessons/<module>, …) straight away
     "last_module": "",           # last Lectern module a flashcard went to
     "reader": {},                # reader mode: size, font, theme
+    "transitions": True,         # pages fade / slide, new tabs zoom out of the + button
+    "dark_sites": [],            # sites shown dark (moon button)
+    "zaps": {},                  # site -> [CSS selectors hidden with Zap]
+    "boosts": {},                # site -> your own CSS for it
 }
 
 # --------------------------------------------------------------------------------------------- pure helpers
@@ -540,9 +544,13 @@ code { font: 13px "JetBrains Mono", monospace; }
 """
 
 
-def page(title, body):
+def page(title, body, accent="#E11D2E"):
+    acc = accent if re.match(r"^#[0-9a-fA-F]{6}$", str(accent)) else "#E11D2E"
+    tint = f":root {{ --acc:{acc}; --line: color-mix(in srgb, {acc} 22%, transparent); }}" \
+           f" body {{ background: radial-gradient(1200px 600px at 50% -10%, color-mix(in srgb, {acc} 15%, " \
+           f"transparent), transparent 70%), var(--bg); }}"
     return (f"<!doctype html><html><head><meta charset=utf-8><title>{html.escape(title)}</title>"
-            f"<meta name=viewport content='width=device-width'><style>{PAGE_CSS}</style></head>"
+            f"<meta name=viewport content='width=device-width'><style>{PAGE_CSS}{tint}</style></head>"
             f"<body>{body}</body></html>")
 
 
@@ -589,7 +597,7 @@ def newtab_page(app, space):
                          f"<span class=mut>{when}</span></div>")
         if cards:
             parts.append(f"<div class=cards>{''.join(cards)}</div>")
-    return page("New tab", "".join(parts))
+    return page("New tab", "".join(parts), space.accent)
 
 
 def blocked_page(app, url):
@@ -605,6 +613,7 @@ def blocked_page(app, url):
 # --------------------------------------------------------------------------------------------- spaces & tabs
 class Space:
     def __init__(self, app, d):
+        self.d = d
         self.id, self.name, self.icon = d["id"], d.get("name", d["id"]), d.get("icon", "•")
         self.private = bool(d.get("private"))
         if self.private:
@@ -620,6 +629,11 @@ class Space:
         self.tabs = []
         self.folders = []        # [{"id", "name", "color", "open"}]
         self.current = None
+
+    @property
+    def accent(self):
+        a = self.d.get("accent")
+        return a if re.match(r"^#[0-9a-fA-F]{6}$", str(a or "")) else SPACE_ACCENTS.get(self.id, "#E11D2E")
 
 
 class Tab:
@@ -648,7 +662,10 @@ class Tab:
         self.view.set_hexpand(True)
         self.view.set_vexpand(True)
         self.holder = Gtk.Box(hexpand=True, vexpand=True, visible=False)
-        self.holder.append(self.view)
+        self.stage = Gtk.Overlay(child=self.view, hexpand=True, vexpand=True)
+        self.fx = TransitionLayer(self.stage)
+        self.stage.add_overlay(self.fx)
+        self.holder.append(self.stage)
         win.deck.append(self.holder)
         v = self.view
         v.connect("notify::title", self._changed)
@@ -824,7 +841,10 @@ class Tab:
     def _load_changed(self, view, event):
         if event == WebKit.LoadEvent.STARTED and self is self.win.cur:
             self.win.reveal_bar(True)
+        if event == WebKit.LoadEvent.STARTED:
+            self._transition_start()
         if event == WebKit.LoadEvent.COMMITTED:
+            self._transition_go()
             uri = view.get_uri() or ""
             if not uri.startswith("kuro://blocked"):
                 self.parked = None
@@ -835,6 +855,40 @@ class Tab:
         elif event == WebKit.LoadEvent.FINISHED and not self.space.private and self.win.app.history:
             self.win.app.history.add(view.get_uri() or "", view.get_title() or "")
         self.win.on_tab_changed(self)
+
+    def _transition_start(self):
+        """Keep a picture of the page that's going, so the new one can fade (or slide) in over it."""
+        self.nav_dir, self.win.nav_dir = getattr(self.win, "nav_dir", 0), 0
+        self.old_pic, pre = None, getattr(self, "pre_pic", None)
+        self.pre_pic = None
+        if pre is not None:                 # back / forward: the picture was taken before going
+            self.old_pic, self.committed, self.old_token = pre, False, object()
+            return
+        if not (self.win.app.conf["transitions"] and motion_on() and self.holder.get_mapped()) or self.asleep:
+            return
+        if not (self.view.get_uri() or "").startswith(("http", "kuro")):
+            return
+        token = self.old_token = object()
+
+        def done(view, res):
+            try:
+                tex = view.get_snapshot_finish(res)
+            except GLib.Error:
+                return
+            if token is self.old_token and not self.committed:     # too late once the new page is in
+                self.old_pic = tex
+        self.committed = False
+        self.view.get_snapshot(WebKit.SnapshotRegion.VISIBLE, WebKit.SnapshotOptions.NONE, None, done)
+
+    def _transition_go(self):
+        self.committed = True
+        tex, self.old_pic = getattr(self, "old_pic", None), None
+        if tex is None:
+            return
+        self.fx.hold(tex)
+        mode = "slide" if getattr(self, "nav_dir", 0) else "fade"
+        GLib.timeout_add(90, lambda: self.fx.play(mode, tex, 300 if mode == "slide" else 260,
+                                                  direction=1 if self.nav_dir < 0 else -1) and False)
 
     def _create(self, view, _action):
         new = WebKit.WebView(related_view=view)
@@ -1004,7 +1058,8 @@ class PipWindow(Gtk.Window):
         super().__init__(application=tab.win.app, title="Picture-in-Picture", decorated=False,
                          default_width=480, default_height=270, css_classes=["kuro-pip"])
         self.tab = tab
-        tab.holder.remove(tab.view)
+        tab.stage.set_child(None)
+        tab.stage.set_visible(False)
         self.placeholder = Adw.StatusPage(icon_name="view-paged-symbolic", title="Playing in picture-in-picture",
                                           hexpand=True, vexpand=True)
         back = Gtk.Button(label="Bring it back", css_classes=["pill", "suggested-action"], halign=Gtk.Align.CENTER)
@@ -1043,7 +1098,8 @@ class PipWindow(Gtk.Window):
         tab.view.evaluate_javascript(PIP_OFF, -1, None, None, None, None, None)
         self.get_child().set_child(None)
         tab.holder.remove(self.placeholder)
-        tab.holder.append(tab.view)
+        tab.stage.set_child(tab.view)
+        tab.stage.set_visible(True)
         tab.pip = None
         tab.row.update()
         return False
@@ -1126,6 +1182,10 @@ class BarLook:
     def wanted_uri(self):
         if not self.win.app.conf["bar_wallpaper"]:
             return None
+        sp = self.win.space
+        own = sp.d.get("wallpaper") if sp is not None else None
+        if isinstance(own, str) and own and os.path.exists(own):
+            return own
         env = os.environ.get("KURO_BROWSER_WALLPAPER")
         if env is not None:
             return env or None
@@ -1327,15 +1387,17 @@ class EmberLine(Gtk.Widget):
         x, a = w * self.shown, max(self.alpha, 0)
         if x < 1 or a <= 0:
             return
+        c = getattr(self.get_root(), "accent", (0.88, 0.11, 0.18))
+        lit = tuple(v + (1 - v) * 0.35 for v in c)
+        hot = tuple(v + (1 - v) * 0.7 for v in c)
         s.append_linear_gradient(rect(0, 0, x, 3), point(0, 0), point(x, 0),
-                                 stops((0, rgba(0.88, 0.11, 0.18, 0)), (0.5, rgba(1, 0.27, 0.33, 0.8 * a)),
-                                       (1, rgba(1, 0.5, 0.42, a))))
+                                 stops((0, rgba(*c, 0)), (0.5, rgba(*lit, 0.8 * a)), (1, rgba(*hot, a))))
         s.append_linear_gradient(rect(0, 3, x, 5), point(0, 3), point(0, 8),     # soft glow under the trail
-                                 stops((0, rgba(1, 0.27, 0.33, 0.28 * a)), (1, rgba(1, 0.27, 0.33, 0))))
+                                 stops((0, rgba(*lit, 0.28 * a)), (1, rgba(*lit, 0))))
         r = 9 + 1.8 * math.sin(self.phase * 13) + 0.9 * math.sin(self.phase * 31)
         s.append_radial_gradient(rect(x - 20, 0, 40, 12), point(x, 1.5), r * 1.4, r, 0, 1,
-                                 stops((0, rgba(1, 0.96, 0.88, a)), (0.18, rgba(1, 0.62, 0.45, 0.95 * a)),
-                                       (0.5, rgba(1, 0.3, 0.33, 0.45 * a)), (1, rgba(1, 0.27, 0.33, 0))))
+                                 stops((0, rgba(1, 0.97, 0.92, a)), (0.18, rgba(*hot, 0.95 * a)),
+                                       (0.5, rgba(*lit, 0.45 * a)), (1, rgba(*c, 0))))
 
 
 class InkSlash(Gtk.Widget):
@@ -1369,11 +1431,203 @@ class InkSlash(Gtk.Widget):
         s.save()
         s.translate(point(x, 0))
         s.transform(Gsk.Transform.new().skew(-26, 0))
+        c = getattr(self.get_root(), "accent", (0.88, 0.11, 0.18))
+        lit = tuple(v + (1 - v) * 0.3 for v in c)
         s.append_linear_gradient(rect(0, 3, 26, h - 6), point(0, 0), point(26, 0),
-                                 stops((0, rgba(1, 0.27, 0.33, 0)), (0.35, rgba(1, 0.27, 0.33, a)),
-                                       (1, rgba(0.88, 0.11, 0.18, a))))
-        s.append_color(rgba(1, 0.55, 0.5, 0.7 * a), rect(-12, 6, 5, h - 12))
+                                 stops((0, rgba(*lit, 0)), (0.35, rgba(*lit, a)), (1, rgba(*c, a))))
+        s.append_color(rgba(*(v + (1 - v) * 0.5 for v in c), 0.7 * a), rect(-12, 6, 5, h - 12))
         s.restore()
+
+
+# --------------------------------------------------------------------------------------------- transitions
+class TransitionLayer(Gtk.Widget):
+    """Drawn over one page for a moment: the old page fading or sliding away, or a new tab zooming out of the
+    + button. Gone (and not drawing) the rest of the time."""
+
+    def __init__(self, stage):
+        super().__init__(can_target=False, visible=False)
+        self.stage = stage
+        self.mode, self.tex, self.p = None, None, 1.0
+        self.dir = 1
+        self.from_rect = None
+        self.colour = (0.88, 0.11, 0.18)
+        self.anim = Adw.TimedAnimation.new(self, 0, 1, 300, Adw.CallbackAnimationTarget.new(self._step))
+        self.anim.connect("done", lambda *_: self.set_visible(False))
+
+    def _step(self, v):
+        self.p = v
+        self.queue_draw()
+
+    def play(self, mode, tex=None, ms=280, direction=1, from_rect=None, colour=None):
+        if not motion_on():
+            return
+        self.mode, self.tex, self.dir, self.from_rect = mode, tex, direction, from_rect
+        if colour:
+            self.colour = colour
+        self.p = 0.0
+        self.set_visible(True)
+        self.anim.set_duration(ms)
+        self.anim.set_easing(Adw.Easing.EASE_OUT_CUBIC)
+        self.anim.reset()
+        self.anim.play()
+
+    def hold(self, tex):
+        """Show TEX (the old page) still, until play() takes it away."""
+        if not motion_on() or tex is None:
+            return
+        self.anim.reset()
+        self.mode, self.tex, self.p = "fade", tex, 0.0
+        self.set_visible(True)
+        self.queue_draw()
+
+    def do_snapshot(self, s):
+        w, h = self.get_width(), self.get_height()
+        p = self.p
+        if self.mode in ("fade", "slide") and self.tex is not None:
+            s.push_opacity(max(0.0, 1 - p) if self.mode == "fade" else max(0.0, 1 - p * 0.8))
+            x = w * 0.35 * p * self.dir if self.mode == "slide" else 0
+            s.append_texture(self.tex, rect(x, 0, w, h))
+            s.pop()
+            if self.mode == "slide":          # a soft shadow on the edge the page slides away from
+                edge = x if self.dir > 0 else x + w
+                s.append_linear_gradient(rect(edge - 24, 0, 24, h), point(edge - 24, 0), point(edge, 0),
+                                         stops((0, rgba(0, 0, 0, 0)), (1, rgba(0, 0, 0, 0.25 * (1 - p)))))
+        elif self.mode == "zoom" and self.from_rect is not None:
+            fx, fy, fw, fh = self.from_rect
+            e = p
+            r = rect(fx + (0 - fx) * e, fy + (0 - fy) * e, fw + (w - fw) * e, fh + (h - fh) * e)
+            c = self.colour
+            rr = Gsk.RoundedRect()
+            rad = 14 * (1 - e)
+            size = Graphene.Size().init(rad, rad)
+            rr.init(r, size, size, size, size)
+            s.push_rounded_clip(rr)
+            s.append_color(rgba(*c, 0.35 * (1 - e) ** 1.3), r)
+            s.pop()
+            s.append_border(rr, [2, 2, 2, 2], [rgba(*c, 0.8 * (1 - e))] * 4)
+
+
+class SpaceWipe(Gtk.Widget):
+    """Switching Spaces: a ring of the new Space's colour sweeps out from its button across the window."""
+
+    def __init__(self):
+        super().__init__(can_target=False, visible=False)
+        self.cx = self.cy = 0
+        self.colour = (0.88, 0.11, 0.18)
+        self.p = 1.0
+        self.anim = Adw.TimedAnimation.new(self, 0, 1, 560, Adw.CallbackAnimationTarget.new(self._step))
+        self.anim.set_easing(Adw.Easing.EASE_OUT_QUAD)
+        self.anim.connect("done", lambda *_: self.set_visible(False))
+
+    def _step(self, v):
+        self.p = v
+        self.queue_draw()
+
+    def play(self, x, y, colour):
+        if not motion_on():
+            return
+        self.cx, self.cy, self.colour = x, y, colour
+        self.set_visible(True)
+        self.anim.reset()
+        self.anim.play()
+
+    def do_snapshot(self, s):
+        w, h = self.get_width(), self.get_height()
+        far = math.hypot(max(self.cx, w - self.cx), max(self.cy, h - self.cy))
+        r = max(1.0, far * self.p * 1.05)
+        c, a = self.colour, (1 - self.p) ** 1.2
+        s.append_radial_gradient(rect(0, 0, w, h), point(self.cx, self.cy), r, r, 0, 1,
+                                 stops((0, rgba(*c, 0.10 * a)), (0.82, rgba(*c, 0.22 * a)), (0.96, rgba(*c, 0.55 * a)),
+                                       (1, rgba(*c, 0))))
+
+
+def hex_rgb(h, default=(0.88, 0.11, 0.18)):
+    m = re.match(r"^#([0-9a-fA-F]{6})$", str(h or ""))
+    if not m:
+        return default
+    v = m.group(1)
+    return tuple(int(v[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+SPACE_ACCENTS = {"personal": "#E11D2E", "study": "#3B82F6", "private": "#8B5CF6"}
+ACCENT_CHOICES = ["#E11D2E", "#F97316", "#F59E0B", "#22C55E", "#14B8A6", "#3B82F6", "#8B5CF6", "#EC4899"]
+DARK_CSS = ("html { filter: invert(0.9) hue-rotate(180deg) !important; background: #fff !important; }"
+            " img, video, picture, canvas, iframe, embed, object, svg image, [style*='background-image'] "
+            "{ filter: invert(1) hue-rotate(180deg) !important; }")
+
+
+def safe_selector(sel):
+    """A CSS selector from the Zap picker, or None if it could break out of its rule."""
+    sel = (sel or "").strip()
+    if not sel or len(sel) > 300 or any(c in sel for c in "{}@;<") or "/*" in sel:
+        return None
+    return sel
+
+
+def site_patterns(host):
+    """URL patterns (WebKit allow-list) for a site and its subdomains."""
+    host = host.lower().removeprefix("www.")
+    return [f"*://{host}/*", f"*://*.{host}/*"]
+
+
+# Zap mode, in Kuro's own script world: outline what's under the pointer; a click hides it (and remembers it).
+ZAP_JS = r"""(() => {
+  if (window.__kuroZap) return 'on';
+  const post = m => window.webkit.messageHandlers.kuroBar.postMessage(JSON.stringify(m));
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid ACCENT;' +
+    'background:ACCENT22;border-radius:6px;transition:all .08s ease-out;box-shadow:0 0 0 4000px rgba(0,0,0,.08)';
+  const tag = document.createElement('div');
+  tag.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;background:ACCENT;color:#fff;' +
+    'font:700 11px system-ui;padding:3px 8px;border-radius:999px';
+  document.documentElement.append(box, tag);
+  let cur = null;
+  const ok = c => c && !/\d{3,}|^(js-|is-|has-)|--|__/.test(c) && c.length < 30;
+  const sel = el => {
+    const parts = [];
+    for (let e = el, d = 0; e && e.nodeType === 1 && e !== document.documentElement && d < 5; e = e.parentElement, d++) {
+      if (e.id && /^[a-zA-Z][\w-]{1,40}$/.test(e.id) && !/\d{3,}/.test(e.id)) { parts.unshift('#' + CSS.escape(e.id)); break; }
+      let s = e.tagName.toLowerCase();
+      const cls = [...e.classList].filter(ok).slice(0, 2);
+      if (cls.length) s += '.' + cls.map(CSS.escape).join('.');
+      const sib = e.parentElement ? [...e.parentElement.children].filter(x => x.tagName === e.tagName) : [];
+      if (!cls.length && sib.length > 1) s += `:nth-of-type(${sib.indexOf(e) + 1})`;
+      parts.unshift(s);
+      const q = parts.join(' > ');
+      try { if (document.querySelectorAll(q).length === 1) return q; } catch (x) {}
+    }
+    return parts.join(' > ');
+  };
+  const move = ev => {
+    const el = document.elementFromPoint(ev.clientX, ev.clientY);
+    if (!el || el === box || el === tag || el === document.body || el === document.documentElement) return;
+    cur = el;
+    const r = el.getBoundingClientRect();
+    Object.assign(box.style, {left: r.left - 3 + 'px', top: r.top - 3 + 'px', width: r.width + 6 + 'px',
+      height: r.height + 6 + 'px'});
+    tag.textContent = '✂ ' + el.tagName.toLowerCase() + (el.classList[0] ? '.' + el.classList[0] : '');
+    Object.assign(tag.style, {left: Math.max(4, r.left) + 'px', top: Math.max(4, r.top - 26) + 'px'});
+  };
+  const stop = () => {
+    removeEventListener('mousemove', move, true); removeEventListener('click', click, true);
+    removeEventListener('keydown', key, true); box.remove(); tag.remove(); window.__kuroZap = 0;
+    post({k: 'zap-done', page: location.href});
+  };
+  const click = ev => {
+    ev.preventDefault(); ev.stopPropagation();
+    if (!cur) return;
+    const s = sel(cur), el = cur;
+    el.style.transition = 'transform .25s ease-in, opacity .25s ease-in';
+    el.style.transform = 'scale(.92)'; el.style.opacity = '0';
+    setTimeout(() => { el.style.display = 'none'; }, 260);
+    post({k: 'zap', page: location.href, sel: s, what: tag.textContent.slice(2)});
+  };
+  const key = ev => { if (ev.key === 'Escape') { ev.preventDefault(); stop(); } };
+  addEventListener('mousemove', move, true); addEventListener('click', click, true);
+  addEventListener('keydown', key, true);
+  window.__kuroZap = {stop};
+  return 'on';
+})()"""
 
 
 # --------------------------------------------------------------------------------------------- reader + voice
@@ -1634,21 +1888,26 @@ class Speaker:
 CSS = """
 window.kuro-browser .sidebar-pane { background-color: alpha(@window_bg_color, 0.82); }
 window.kuro-browser.private .sidebar-pane { background-color: alpha(#2a1838, 0.92); }
-.brand { font-family: Bangers, sans-serif; font-size: 15pt; letter-spacing: 1.5px; color: #FF4655; }
+@define-color kuro_accent #E11D2E;
+@define-color kuro_accent_bright #FF4655;
+.brand { font-family: Bangers, sans-serif; font-size: 15pt; letter-spacing: 1.5px; color: @kuro_accent_bright;
+         transition: color 400ms ease; }
 entry.address { border-radius: 999px; padding-left: 12px; min-height: 34px; margin: 2px 6px;
                 transition: min-height 240ms cubic-bezier(.2,.8,.2,1), margin 240ms cubic-bezier(.2,.8,.2,1),
                             box-shadow 280ms ease, outline-color 200ms ease; }
 entry.address:focus-within { min-height: 40px; margin: 0 3px; outline-color: transparent;
-                             box-shadow: 0 0 0 2px alpha(#FF4655, .7), 0 0 18px 2px alpha(#FF4655, .30); }
+                             box-shadow: 0 0 0 2px alpha(@kuro_accent_bright, .7), 0 0 18px 2px alpha(@kuro_accent_bright, .30); }
 list.tabs { background: transparent; }
 list.tabs > row.kuro-tab { border-radius: 10px; margin: 1px 6px; }
-list.tabs > row.kuro-tab:selected { background-color: alpha(#E11D2E, 0.20); }
+list.tabs > row.kuro-tab { transition: background-color 400ms ease; }
+list.tabs > row.kuro-tab:selected { background-color: alpha(@kuro_accent, 0.22); }
 list.tabs > row.kuro-tab:hover:not(:selected) { background-color: alpha(currentColor, 0.06); }
 row.kuro-tab button.tab-close { opacity: 0; min-height: 22px; min-width: 22px; padding: 0; }
 row.kuro-tab:hover button.tab-close, row.kuro-tab:selected button.tab-close { opacity: 0.7; }
 .section { font-size: 8.5pt; font-weight: 800; letter-spacing: 1.5px; opacity: 0.55; margin: 8px 14px 2px; }
 button.space { border-radius: 10px; min-width: 36px; font-size: 14pt; padding: 2px; }
-button.space:checked { background-color: alpha(#E11D2E, 0.25); }
+button.space { transition: background-color 400ms ease; }
+button.space:checked { background-color: alpha(@kuro_accent, 0.28); }
 .focus-chip { background-color: #E11D2E; color: white; border-radius: 999px; padding: 2px 10px;
               font-weight: 800; font-size: 8.5pt; }
 .kuro-bar { background-color: @headerbar_bg_color; }
@@ -1673,29 +1932,29 @@ image.lock.lock-shake { animation: lock-shake 520ms ease-in-out; }
                         80% { -gtk-icon-transform: translateX(2px) rotate(4deg); } }
 button.shield { padding-left: 8px; padding-right: 8px; }
 button.shield .shield-count { font-size: 8pt; font-weight: 800; font-feature-settings: "tnum"; color: white;
-                              background-color: #E11D2E; border-radius: 999px; padding: 0 6px; min-width: 8px; }
+                              background-color: @kuro_accent; border-radius: 999px; padding: 0 6px; min-width: 8px; }
 button.shield.shield-ping { animation: shield-ping 650ms ease-out; }
-@keyframes shield-ping { from { box-shadow: 0 0 0 0 alpha(#FF4655, .65); }
-                         to { box-shadow: 0 0 0 10px alpha(#FF4655, 0); } }
+@keyframes shield-ping { from { box-shadow: 0 0 0 0 alpha(@kuro_accent_bright, .65); }
+                         to { box-shadow: 0 0 0 10px alpha(@kuro_accent_bright, 0); } }
 menubutton.kuro-hub > button { padding: 0 9px; }
-label.kuro-k { font-family: Bangers, Impact, sans-serif; font-size: 17pt; color: #FF4655; }
+label.kuro-k { font-family: Bangers, Impact, sans-serif; font-size: 17pt; color: @kuro_accent_bright; }
 menubutton.kuro-hub > button:checked label.kuro-k { color: white; }
-menubutton.kuro-hub > button:checked { background-color: #E11D2E; }
+menubutton.kuro-hub > button:checked { background-color: @kuro_accent; }
 popover.kuro-hub-pop > contents { padding: 16px; border-radius: 18px; }
 .hub-item { animation: hub-in 320ms cubic-bezier(.2,.8,.2,1) backwards; }
 .hub-d1 { animation-delay: 40ms; } .hub-d2 { animation-delay: 80ms; } .hub-d3 { animation-delay: 120ms; }
 .hub-d4 { animation-delay: 160ms; } .hub-d5 { animation-delay: 200ms; }
 @keyframes hub-in { from { opacity: 0; margin-top: 10px; } to { opacity: 1; margin-top: 0; } }
-.hub-title { font-family: Bangers, Impact, sans-serif; font-size: 20pt; letter-spacing: 2px; color: #FF4655; }
+.hub-title { font-family: Bangers, Impact, sans-serif; font-size: 20pt; letter-spacing: 2px; color: @kuro_accent_bright; }
 .hub-head { font-size: 8.5pt; font-weight: 800; letter-spacing: 1.5px; opacity: .6; }
 .hub-class { padding: 6px 10px; border-radius: 12px; background-color: alpha(currentColor, .05); }
-.hub-class.now { background-color: alpha(#E11D2E, .16); }
+.hub-class.now { background-color: alpha(@kuro_accent, .16); }
 .hub-class.past { opacity: .5; }
 .hub-chip { padding: 4px 10px; border-radius: 999px; background-color: alpha(currentColor, .07); font-weight: 650; }
 button.hub-app { border-radius: 14px; padding: 8px 2px; min-width: 76px; }
-button.hub-app:hover { background-color: alpha(#E11D2E, .14); }
+button.hub-app:hover { background-color: alpha(@kuro_accent, .14); }
 button.hub-app label { font-size: 8.5pt; }
-.split-right { border-left: 4px solid alpha(#E11D2E, 0.35); }
+.split-right { border-left: 4px solid alpha(@kuro_accent, 0.35); }
 .pip-bar { padding: 4px; background: linear-gradient(alpha(black, 0.55), transparent); }
 popover.suggest listview, popover.suggest list { background: transparent; }
 list.tabs > row.kuro-tab.in-folder { margin-left: 24px; }
@@ -1703,7 +1962,7 @@ row.kuro-tab.asleep label { opacity: .55; }
 row.kuro-tab.asleep image { opacity: .45; }
 row.kuro-folder { border-radius: 10px; margin: 2px 6px 0; transition: background-color 200ms ease; }
 row.kuro-folder:hover { background-color: alpha(currentColor, .06); }
-row.kuro-folder.drop-here { background-color: alpha(#E11D2E, .22); }
+row.kuro-folder.drop-here { background-color: alpha(@kuro_accent, .22); }
 image.chevron { transition: -gtk-icon-transform 220ms cubic-bezier(.2,.8,.2,1); -gtk-icon-size: 12px; }
 image.chevron.open { -gtk-icon-transform: rotate(90deg); }
 popover.tab-preview > contents { padding: 8px; border-radius: 16px; }
@@ -1715,7 +1974,7 @@ dialog.kuro-palette sheet, dialog.kuro-palette floating-sheet { border-radius: 2
 entry.palette-entry, searchentry.palette-entry { min-height: 44px; font-size: 13pt; border-radius: 14px; }
 list.palette-list { background: transparent; }
 list.palette-list > row { border-radius: 12px; margin: 1px 0; }
-list.palette-list > row:selected { background-color: alpha(#E11D2E, .22); }
+list.palette-list > row:selected { background-color: alpha(@kuro_accent, .22); }
 .palette-kind { font-size: 8pt; font-weight: 800; letter-spacing: 1px; padding: 2px 8px; border-radius: 999px;
                 background-color: alpha(currentColor, .08); }
 .palette-kind.kind-tab { color: #FF4655; } .palette-kind.kind-app { color: #8B5CF6; }
@@ -1726,13 +1985,17 @@ row.pal-d4 { animation-delay: 80ms; } row.pal-d5 { animation-delay: 100ms; } row
 row.pal-d7 { animation-delay: 140ms; }
 .peek-scrim { background-color: alpha(black, .35); }
 .peek-card { border-radius: 20px; background-color: @window_bg_color;
-             box-shadow: 0 18px 60px alpha(black, .45), 0 0 0 1px alpha(#FF4655, .35); }
+             box-shadow: 0 18px 60px alpha(black, .45), 0 0 0 1px alpha(@kuro_accent_bright, .35); }
 .peek-head { padding: 6px 8px 6px 14px; }
 .reader-panel { background-color: @window_bg_color; }
 .reader-bar { padding: 4px 6px; border-bottom: 1px solid alpha(currentColor, .08); }
-button.reader-play { color: #FF4655; }
+button.reader-play { color: @kuro_accent_bright; }
 textview.card-back { border-radius: 12px; }
 scrolledwindow.card-back-scroll { border-radius: 12px; border: 1px solid alpha(currentColor, .12); }
+button.moon:checked, button.zap:checked { background-color: alpha(@kuro_accent, .3); color: @kuro_accent_bright; }
+button.moon.moon-spin image { animation: moon-spin 560ms cubic-bezier(.2,.9,.3,1.3); }
+@keyframes moon-spin { from { -gtk-icon-transform: rotate(-200deg) scale(.4); } to { -gtk-icon-transform: none; } }
+button.swatch.chosen { box-shadow: 0 0 0 2px @kuro_accent_bright; }
 """
 
 
@@ -1745,6 +2008,11 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.space = app.spaces[0]
         self.closed = []
         self.ready = False   # Space buttons do nothing until the saved tabs are back
+        self.accent = (0.88, 0.11, 0.18)
+        self.nav_dir = 0
+        self.accent_css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.accent_css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
         self.look = BarLook(self)
         self.title_tab = None       # the tab the title last showed (ink slash on change)
         self.lock_key = None
@@ -1779,7 +2047,7 @@ class BrowserWindow(Adw.ApplicationWindow):
         loose = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)    # dropped below the tabs: no folder
         loose.connect("drop", lambda _t, val, *_: self.drop_tab(val, folder=None))
         self.pinned_label = Gtk.Label(label="PINNED", xalign=0, css_classes=["section"])
-        new_btn = Gtk.Button(css_classes=["flat"], margin_start=6, margin_end=6)
+        new_btn = self.new_btn = Gtk.Button(css_classes=["flat"], margin_start=6, margin_end=6)
         nb = Gtk.Box(spacing=8, margin_start=2)
         nb.append(Gtk.Image(icon_name="list-add-symbolic"))
         nb.append(Gtk.Label(label="New tab", xalign=0))
@@ -1839,8 +2107,8 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.back_btn = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Back (Alt+←)")
         self.fwd_btn = Gtk.Button(icon_name="go-next-symbolic", tooltip_text="Forward (Alt+→)")
         self.reload_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Reload (Ctrl+R)")
-        self.back_btn.connect("clicked", lambda *_: self.cur and self.cur.view.go_back())
-        self.fwd_btn.connect("clicked", lambda *_: self.cur and self.cur.view.go_forward())
+        self.back_btn.connect("clicked", lambda *_: self.go(-1))
+        self.fwd_btn.connect("clicked", lambda *_: self.go(1))
         self.reload_btn.connect("clicked", lambda *_: self.reload())
         self.hub_btn = self._hub_button()
         for w in (self.hub_btn, self.sidebar_btn, self.back_btn, self.fwd_btn, self.reload_btn):
@@ -1870,7 +2138,14 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.pip_btn.connect("clicked", lambda *_: self.pip())
         self.reader_btn = Gtk.Button(icon_name="x-office-document-symbolic", tooltip_text="Reader mode (F9)")
         self.reader_btn.connect("clicked", lambda *_: self.reader())
-        for w in (self.shield_btn, self.split_btn, self.pip_btn, self.reader_btn, self.focus_count):
+        self.moon_btn = Gtk.ToggleButton(icon_name="weather-clear-night-symbolic", css_classes=["moon"],
+                                         tooltip_text="Dark mode for this site")
+        self.moon_btn.connect("toggled", self._moon_toggled)
+        self.zap_btn = Gtk.ToggleButton(icon_name="edit-cut-symbolic", css_classes=["zap"],
+                                        tooltip_text="Zap: click things on the page to hide them for good (Esc to stop)")
+        self.zap_btn.connect("toggled", lambda *_: self.zap())
+        for w in (self.shield_btn, self.split_btn, self.pip_btn, self.reader_btn, self.zap_btn, self.moon_btn,
+                  self.focus_count):
             head.pack_end(w)
         self.bar = BarBackdrop(self.look, head, tinted=True)
 
@@ -1903,7 +2178,10 @@ class BrowserWindow(Adw.ApplicationWindow):
                                                max_sidebar_width=300, sidebar_width_fraction=0.2)
         self.sidebar_btn.bind_property("active", self.split_view, "show-sidebar",
                                        GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
-        self.set_content(self.split_view)
+        self.wipe = SpaceWipe()
+        wrap = Gtk.Overlay(child=self.split_view)
+        wrap.add_overlay(self.wipe)
+        self.set_content(wrap)
         self.connect("notify::fullscreened", self._fullscreen)
         self.connect("close-request", lambda *_: app.save_session(now=True) or False)
         self._actions()
@@ -1926,8 +2204,8 @@ class BrowserWindow(Adw.ApplicationWindow):
             "reload": (self.reload, ["<Control>r", "F5"]),
             "hard-reload": (lambda: self.cur and self.cur.view.reload_bypass_cache(), ["<Control><Shift>r",
                                                                                       "<Shift>F5"]),
-            "back": (lambda: self.cur and self.cur.view.go_back(), ["<Alt>Left"]),
-            "forward": (lambda: self.cur and self.cur.view.go_forward(), ["<Alt>Right"]),
+            "back": (lambda: self.go(-1), ["<Alt>Left"]),
+            "forward": (lambda: self.go(1), ["<Alt>Right"]),
             "next-tab": (lambda: self.cycle(1), ["<Control>Tab", "<Control>Page_Down"]),
             "prev-tab": (lambda: self.cycle(-1), ["<Control><Shift>Tab", "<Control>Page_Up",
                                                   "<Control><Shift>ISO_Left_Tab"]),
@@ -1955,6 +2233,11 @@ class BrowserWindow(Adw.ApplicationWindow):
             "peek-link": (lambda: getattr(self, "_menu_link", None) and self.peek(self._menu_link, self.space), []),
             "phone-link": (lambda: self.send_to_phone(getattr(self, "_menu_link", None)), []),
             "send-to-phone": (lambda: self.cur and self.send_to_phone(self.cur.uri()), []),
+            "space-look": (self.space_look_dialog, []),
+            "boost": (self.boost_dialog, []),
+            "zap": (lambda: self.zap_btn.set_active(not self.zap_btn.get_active()), ["<Control><Shift>x"]),
+            "dark-site": (lambda: self.moon_btn.get_visible() and self.moon_btn.set_active(
+                not self.moon_btn.get_active()), ["<Control><Shift>n"]),
         }
         sc = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         for name, (cb, keys) in acts.items():
@@ -1975,7 +2258,7 @@ class BrowserWindow(Adw.ApplicationWindow):
             sc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(f"<Alt>{i}"),
                                              Gtk.CallbackAction.new(lambda *_a, i=i: self.nth_space(i) or True)))
         self.add_controller(sc)
-        for key in ("bar_wallpaper", "bar_tint", "bar_autohide"):
+        for key in ("bar_wallpaper", "bar_tint", "bar_autohide", "transitions"):
             a = Gio.SimpleAction.new_stateful(key.replace("_", "-"), None,
                                               GLib.Variant.new_boolean(self.app.conf[key]))
             a.connect("change-state", self._bar_option, key)
@@ -1996,6 +2279,8 @@ class BrowserWindow(Adw.ApplicationWindow):
         menu.append("Command palette  (Ctrl+K)", "win.palette")
         menu.append("Pin / unpin tab", "win.pin")
         menu.append("Put background tabs to sleep", "win.sleep-now")
+        menu.append("This Space's colour and picture…", "win.space-look")
+        menu.append("Boost this site…", "win.boost")
         menu.append("Focus sites…", "win.focus-sites")
         menu.append("Open downloads", "win.downloads")
         menu.append("Clear the Private space", "win.clear-private")
@@ -2003,6 +2288,7 @@ class BrowserWindow(Adw.ApplicationWindow):
         bar.append("Wallpaper behind the bar", "win.bar-wallpaper")
         bar.append("Site colours", "win.bar-tint")
         bar.append("Hide while scrolling down", "win.bar-autohide")
+        bar.append("Page transitions", "win.transitions")
         menu.append_submenu("Top bar", bar)
         return Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, css_classes=["flat"],
                               direction=Gtk.ArrowType.UP, tooltip_text="Menu")
@@ -2361,6 +2647,10 @@ class BrowserWindow(Adw.ApplicationWindow):
         ("Reader mode", "reader", "F9", "x-office-document-symbolic"),
         ("Make a Lectern flashcard from the selection", "make-card", "Ctrl+Shift+C", "starred-symbolic"),
         ("Send this tab to iPhone", "send-to-phone", "", "phone-symbolic"),
+        ("Dark mode for this site", "dark-site", "Ctrl+Shift+N", "weather-clear-night-symbolic"),
+        ("Zap things on this page", "zap", "Ctrl+Shift+X", "edit-cut-symbolic"),
+        ("Boost this site (zapped things, your CSS)…", "boost", "", "applications-graphics-symbolic"),
+        ("This Space's colour and picture…", "space-look", "", "preferences-desktop-appearance-symbolic"),
         ("Put background tabs to sleep", "sleep-now", "", "weather-clear-night-symbolic"),
         ("Show / hide sidebar", "sidebar", "Ctrl+Shift+B", "sidebar-show-symbolic"),
         ("Focus sites…", "focus-sites", "", "security-high-symbolic"),
@@ -2557,6 +2847,251 @@ class BrowserWindow(Adw.ApplicationWindow):
         url = p["view"].get_uri() or p["url"]
         self.close_peek()
         self.add_tab(p["space"], url=url, after=self.cur)
+
+    # ---------------------------------------------------------------- Space looks
+    def go(self, d):
+        """Back (-1) / forward (1). With transitions on, a picture of the page is taken first, so the page can
+        slide away even when the one before comes back from the cache at once."""
+        tab = self.cur
+        if not tab or not (tab.view.can_go_back() if d < 0 else tab.view.can_go_forward()):
+            return
+
+        def now(*_):
+            self.nav_dir = d
+            tab.view.go_back() if d < 0 else tab.view.go_forward()
+        if not (self.app.conf["transitions"] and motion_on() and tab.holder.get_mapped()):
+            now()
+            return
+
+        def shot_done(view, res):
+            try:
+                tab.pre_pic = view.get_snapshot_finish(res)
+            except GLib.Error:
+                tab.pre_pic = None
+            now()
+        tab.view.get_snapshot(WebKit.SnapshotRegion.VISIBLE, WebKit.SnapshotOptions.NONE, None, shot_done)
+
+    def apply_accent(self, space, wipe=False):
+        hexc = space.accent
+        r, g, b = hex_rgb(hexc)
+        self.accent = (r, g, b)
+        br = tuple(round(255 * (c + (1 - c) * 0.25)) for c in (r, g, b))
+        self.accent_css.load_from_string(f"@define-color kuro_accent {hexc}; "
+                                         f"@define-color kuro_accent_bright rgb({br[0]},{br[1]},{br[2]});")
+        if wipe and self.get_mapped():
+            btn = self.space_btns.get(space.id)
+            root = self.wipe.get_parent()
+            ok, pt = btn.compute_point(root, point(btn.get_width() / 2, btn.get_height() / 2)) if btn else (False, None)
+            self.wipe.play(pt.x if ok else 0, pt.y if ok else root.get_height(), self.accent)
+        self.look.load()
+        self.ember.queue_draw()
+
+    def space_look_dialog(self, space=None):
+        sp = space or self.space
+        dlg = Adw.Dialog(title=f"{sp.icon} {sp.name}: look", content_width=440)
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        pg = Adw.PreferencesPage()
+        grp = Adw.PreferencesGroup(description="Each Space has its own colour and can have its own picture behind the "
+                                               "top bar.")
+        name = Adw.EntryRow(title="Name", text=sp.name)
+        icon = Adw.EntryRow(title="Icon (an emoji)", text=sp.icon)
+        grp.add(name)
+        grp.add(icon)
+        pg.add(grp)
+        cg = Adw.PreferencesGroup(title="Colour")
+        swatches = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=8, min_children_per_line=8,
+                               homogeneous=True, margin_top=6, margin_bottom=6)
+        for hexc in ACCENT_CHOICES:
+            b = Gtk.Button(css_classes=["flat", "circular", "swatch"] + (["chosen"] if hexc == sp.accent else []),
+                           tooltip_text=hexc)
+            b.set_child(Gtk.Label(use_markup=True, label=f"<span foreground='{hexc}' size='x-large'>●</span>"))
+            b.connect("clicked", lambda _b, h=hexc: (sp.d.update(accent=h), self._space_changed(sp), dlg.close()))
+            swatches.append(b)
+        cg.add(swatches)
+        pg.add(cg)
+        wg = Adw.PreferencesGroup(title="Behind the top bar")
+        cur = sp.d.get("wallpaper")
+        desk = Adw.ActionRow(title="The desktop wallpaper", activatable=True,
+                             subtitle="Used now" if not cur else "")
+        desk.connect("activated", lambda *_: (sp.d.pop("wallpaper", None), self._space_changed(sp), dlg.close()))
+        pick = Adw.ActionRow(title="A picture of its own…", activatable=True,
+                             subtitle=os.path.basename(cur) if cur else "")
+
+        def picked(fd, res):
+            try:
+                f = fd.open_finish(res)
+            except GLib.Error:
+                return
+            sp.d["wallpaper"] = f.get_path()
+            self._space_changed(sp)
+            dlg.close()
+
+        def choose(*_):
+            fd = Gtk.FileDialog(title="A picture for this Space")
+            flt = Gtk.FileFilter(name="Pictures")
+            flt.add_mime_type("image/*")
+            store = Gio.ListStore.new(Gtk.FileFilter)
+            store.append(flt)
+            fd.set_filters(store)
+            fd.open(self, None, picked)
+        pick.connect("activated", choose)
+        wg.add(desk)
+        wg.add(pick)
+        pg.add(wg)
+
+        def text_saved(*_):
+            sp.d["name"] = name.get_text().strip()[:24] or sp.name
+            sp.d["icon"] = (icon.get_text().strip() or sp.icon)[:4]
+            self._space_changed(sp)
+        name.connect("apply", text_saved)
+        icon.connect("apply", text_saved)
+        name.set_show_apply_button(True)
+        icon.set_show_apply_button(True)
+        tv.set_content(pg)
+        dlg.set_child(tv)
+        dlg.present(self)
+
+    def _space_changed(self, sp):
+        sp.name, sp.icon = sp.d.get("name", sp.name), sp.d.get("icon", sp.icon)
+        self.space_btns[sp.id].set_label(sp.icon)
+        self.app.save_config()
+        if sp is self.space:
+            self.space_title.set_text(f"{sp.icon}  {sp.name.upper()}")
+            self.apply_accent(sp, wipe=True)
+
+    # ---------------------------------------------------------------- site looks: dark mode, Zap, Boosts
+    def apply_styles(self):
+        """Every site style (dark mode, zapped things, your own CSS) as user style sheets for just those sites."""
+        conf, ucm = self.app.conf, self.app.ucm
+        ucm.remove_all_style_sheets()
+        frames, level = WebKit.UserContentInjectedFrames.TOP_FRAME, WebKit.UserStyleLevel.USER
+        dark = [p for h in conf["dark_sites"] for p in site_patterns(h)]
+        if dark:
+            ucm.add_style_sheet(WebKit.UserStyleSheet.new(DARK_CSS, frames, level, dark, None))
+        for host, sels in conf["zaps"].items():
+            sels = [x for x in (safe_selector(x) for x in sels) if x]
+            if sels:
+                ucm.add_style_sheet(WebKit.UserStyleSheet.new(
+                    ",\n".join(sels) + " { display: none !important; }", WebKit.UserContentInjectedFrames.ALL_FRAMES,
+                    level, site_patterns(host), None))
+        for host, css in conf["boosts"].items():
+            if isinstance(css, str) and css.strip():
+                ucm.add_style_sheet(WebKit.UserStyleSheet.new(css, frames, level, site_patterns(host), None))
+
+    def site(self, tab=None):
+        tab = tab or self.cur
+        return host_of(tab.uri()).removeprefix("www.") if tab and tab.uri().startswith(("http://", "https://")) else ""
+
+    def _moon_toggled(self, btn):
+        if getattr(self, "_moon_sync", False):
+            return
+        host = self.site()
+        if not host:
+            return
+        sites = [h for h in self.app.conf["dark_sites"] if h != host]
+        if btn.get_active():
+            sites.append(host)
+        self.app.conf["dark_sites"] = sites
+        self.app.save_config()
+        self.apply_styles()
+        replay_css(self.moon_btn, "moon-spin", 600)
+        self.toast(f"{'🌙 Dark' if btn.get_active() else '☀ Normal'} for {host}", 2)
+
+    def zap(self, on=None):
+        if not self.cur or not self.site():
+            self.zap_btn.set_active(False)
+            return
+        on = self.zap_btn.get_active() if on is None else on
+        if on:
+            acc = "#{:02x}{:02x}{:02x}".format(*(round(c * 255) for c in self.accent))
+            self.cur.view.evaluate_javascript(ZAP_JS.replace("ACCENT", acc), -1, "kuro", None, None, None)
+            self.toast("✂ Zap: click anything to hide it on this site for good. Esc when done", 4)
+        else:
+            self.cur.view.evaluate_javascript("window.__kuroZap && window.__kuroZap.stop && window.__kuroZap.stop()",
+                                              -1, "kuro", None, None, None)
+
+    def on_zapped(self, page, sel, what):
+        host = host_of(page).removeprefix("www.")
+        sel = safe_selector(sel)
+        if not host or not sel:
+            return
+        zaps = self.app.conf["zaps"]
+        lst = zaps.setdefault(host, [])
+        if sel not in lst:
+            lst.append(sel)
+        self.app.save_config()
+        self.apply_styles()
+        t = Adw.Toast(title=GLib.markup_escape_text(f"✂ {what or 'That'} hidden on {host}"), button_label="Undo",
+                      timeout=4)
+        t.connect("button-clicked", lambda *_: self.unzap(host, sel))
+        self.toasts.add_toast(t)
+
+    def unzap(self, host, sel=None):
+        lst = self.app.conf["zaps"].get(host, [])
+        if sel is None:
+            lst.clear()
+        elif sel in lst:
+            lst.remove(sel)
+        if not lst:
+            self.app.conf["zaps"].pop(host, None)
+        self.app.save_config()
+        self.apply_styles()
+        if self.cur and self.site() == host:
+            self.cur.view.reload()
+
+    def boost_dialog(self):
+        host = self.site()
+        if not host:
+            self.toast("Boosts work on web pages")
+            return
+        conf = self.app.conf
+        dlg = Adw.Dialog(title=f"Boost {host}", content_width=520, content_height=560)
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        pg = Adw.PreferencesPage()
+        g1 = Adw.PreferencesGroup()
+        dark = Adw.SwitchRow(title="Dark mode", subtitle="Flip this site's colours", active=host in conf["dark_sites"])
+        dark.connect("notify::active", lambda r, _p: self.moon_btn.set_active(r.get_active()))
+        g1.add(dark)
+        pg.add(g1)
+        g2 = Adw.PreferencesGroup(title="Zapped", description="Things you hid with ✂ Zap.")
+        zl = conf["zaps"].get(host, [])
+        if not zl:
+            g2.add(Adw.ActionRow(title="Nothing zapped yet", subtitle="Press ✂ in the top bar, then click things"))
+        for sel in list(zl):
+            r = Adw.ActionRow(title=GLib.markup_escape_text(sel), title_lines=2)
+            rm = Gtk.Button(icon_name="edit-undo-symbolic", css_classes=["flat"], valign=Gtk.Align.CENTER,
+                            tooltip_text="Bring it back")
+            rm.connect("clicked", lambda _b, sel=sel, r=r: (self.unzap(host, sel), g2.remove(r)))
+            r.add_suffix(rm)
+            g2.add(r)
+        pg.add(g2)
+        g3 = Adw.PreferencesGroup(title="Your own CSS", description="Applied to this site only, after its own styles.")
+        buf = Gtk.TextBuffer(text=conf["boosts"].get(host, ""))
+        view = Gtk.TextView(buffer=buf, monospace=True, top_margin=10, bottom_margin=10, left_margin=10,
+                            right_margin=10, css_classes=["card-back"])
+        g3.add(Gtk.ScrolledWindow(child=view, min_content_height=160, css_classes=["card-back-scroll"]))
+        save = Gtk.Button(label="Save CSS", css_classes=["pill", "suggested-action"], margin_top=10,
+                          halign=Gtk.Align.END)
+
+        def saved(*_):
+            css = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+            if css.strip():
+                conf["boosts"][host] = css[:20000]
+            else:
+                conf["boosts"].pop(host, None)
+            self.app.save_config()
+            self.apply_styles()
+            if self.cur:
+                self.cur.view.reload()
+            self.toast(f"Boost saved for {host}", 2)
+        save.connect("clicked", saved)
+        g3.add(save)
+        pg.add(g3)
+        tv.set_content(pg)
+        dlg.set_child(tv)
+        dlg.present(self)
 
     # ---------------------------------------------------------------- page right-click menu
     def on_context_menu(self, tab, view, menu, hit):
@@ -3017,7 +3552,19 @@ class BrowserWindow(Adw.ApplicationWindow):
         tab = self.add_tab(space or self.space, url=url)
         if url == NEWTAB:
             GLib.timeout_add(150, lambda: tab.view.grab_focus() and False)
+        if self.app.conf["transitions"] and self.ready:
+            GLib.timeout_add(20, lambda: self._zoom_in(tab) and False)
         return tab
+
+    def _zoom_in(self, tab):
+        """The new tab grows out of the + button."""
+        st = tab.stage
+        if not st.get_mapped():
+            return
+        b = self.new_btn
+        ok, pt = b.compute_point(st, point(0, 0)) if b.get_mapped() else (False, None)
+        r = (pt.x, pt.y, b.get_width(), b.get_height()) if ok else (st.get_width() / 2 - 40, 20, 80, 40)
+        tab.fx.play("zoom", ms=340, from_rect=r, colour=self.accent)
 
     def open_text(self, text, new=True):
         url = to_url(text, self.app.conf["search"])
@@ -3153,6 +3700,8 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.left = self.cur = None
         self.rebuild_rows()
         self.space_title.set_text(f"{space.icon}  {space.name.upper()}")
+        self.apply_accent(space, wipe=self.ready and getattr(self, "_shown_space", None) is not None)
+        self._shown_space = space
         if space.private:
             self.add_css_class("private")
         else:
@@ -3266,7 +3815,7 @@ class BrowserWindow(Adw.ApplicationWindow):
             self.reveal_bar(True)
             self.set_shield_count(len(tab.trackers), ping=False)
         self.look.set_tint(tab.colour() if uri.startswith(("http://", "https://"))
-                           else (0.88, 0.11, 0.18) if uri.startswith("kuro://") else None)
+                           else self.accent if uri.startswith("kuro://") else None)
         self.back_btn.set_sensitive(tab.view.can_go_back())
         self.fwd_btn.set_sensitive(tab.view.can_go_forward())
         self.reload_btn.set_icon_name("process-stop-symbolic" if tab.view.is_loading() else
@@ -3278,6 +3827,14 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.shield_btn.set_active(web and not site_match(host, self.app.conf["shield_off"]))
         self._shield_sync = False
         self._shield_tooltip()
+        site = host.removeprefix("www.")
+        self._moon_sync = True
+        self.moon_btn.set_active(bool(site) and site in self.app.conf["dark_sites"])
+        self._moon_sync = False
+        for b in (self.moon_btn, self.zap_btn):
+            b.set_visible(web)
+        if switched and self.zap_btn.get_active():
+            self.zap_btn.set_active(False)
         self.update_address()
         self.on_progress(tab)
 
@@ -3370,6 +3927,10 @@ class BrowserWindow(Adw.ApplicationWindow):
                     t.trackers.update(u for u in new if match.blocked(u, host))
                 if t is self.cur:
                     self.set_shield_count(len(t.trackers))
+        elif msg.get("k") == "zap" and self.cur in tabs:
+            self.on_zapped(page, msg.get("sel"), str(msg.get("what") or "")[:40])
+        elif msg.get("k") == "zap-done":
+            self.zap_btn.set_active(False)
         elif msg.get("k") == "scroll" and self.cur in tabs and self.app.conf["bar_autohide"]:
             down, y = msg.get("dir") == 1, msg.get("y", 0)
             if down and isinstance(y, (int, float)) and y > 80:
@@ -3696,6 +4257,7 @@ class KuroBrowser(Adw.Application):
         text = " ".join(a for a in args if not a.startswith("--"))
         if first:
             self.win = BrowserWindow(self)
+            self.win.apply_styles()
             self.win.start(self.restore_session(), create=not text)
         if text:
             url = text if re.match(r"^(https?|file|kuro):", text) else to_url(text, self.conf["search"])

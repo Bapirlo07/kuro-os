@@ -70,7 +70,19 @@ def serve(folder):
         f.write(ARTICLE)
     with open(os.path.join(folder, "video.html"), "w") as f:
         f.write(VIDEO)
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=folder)
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/slow"):            # a page that takes a moment (page transitions)
+                time.sleep(0.8)
+                body = b"<!doctype html><title>Kuro Slow</title><h1 style='color:#123'>Slow page</h1>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            super().do_GET()
+    handler = functools.partial(Handler, directory=folder)
     handler.log_message = lambda *a: None
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -87,6 +99,14 @@ def shot(win, path):
         return False
     win.get_renderer().render_texture(node, None).save_to_png(path)
     return True
+
+
+import importlib.machinery  # noqa: E402
+import importlib.util  # noqa: E402
+_ld = importlib.machinery.SourceFileLoader("kb_for_tests", os.path.join(os.path.dirname(__file__), "..", "apps",
+                                                                          "browser", "kuro-browser"))
+kbmod = importlib.util.module_from_spec(importlib.util.spec_from_loader("kb_for_tests", _ld))
+_ld.exec_module(kbmod)
 
 
 def app_cache():
@@ -339,12 +359,12 @@ def run(App, out):
             yield 2000
             pips = [w for w in app.get_windows() if w.get_title() == "Picture-in-Picture"]
             check("PiP window opens with the video", bool(pips) and tab.pip is not None
-                  and tab.view.get_parent() is not tab.holder)
+                  and tab.view.get_parent() is not tab.stage)
             shot(win, os.path.join(out, "5-pip-placeholder.png"))
             if pips:
                 pips[0].close()
                 yield 800
-            check("PiP close puts the video back", tab.pip is None and tab.view.get_parent() is tab.holder)
+            check("PiP close puts the video back", tab.pip is None and tab.view.get_parent() is tab.stage)
         else:
             check("PiP (skipped: no test clip)", True)
 
@@ -362,6 +382,100 @@ def run(App, out):
         saved = os.path.join(dl_dir, "page (1).html")
         check("download skips a planted symlink", not os.path.lexists(outside) and os.path.isfile(saved)
               and os.path.getsize(saved) > 0, sorted(os.listdir(dl_dir)))
+
+        # ---- round 2, batch 3: Space looks, dark mode, Zap, Boosts, transitions
+        played = []
+        fx_cls = type(tab.fx)
+        orig_play = fx_cls.play
+
+        def spy(self_, mode, *a, **k):
+            played.append(mode)
+            return orig_play(self_, mode, *a, **k)
+        fx_cls.play = spy
+        tab.load(base + "/page.html")
+        yield 2000
+        win.select(tab)
+        played.clear()
+        tab.load(base + "/slow.html")
+        yield 2500
+        check("pages fade into each other", "fade" in played, played)
+        played.clear()
+        win.go(-1)
+        yield 2000
+        check("going back slides the old page away", "slide" in played and tab.view.get_title() == "Kuro Test",
+              (played, tab.view.get_title()))
+        played.clear()
+        nt = win.new_tab()
+        yield 600
+        check("a new tab zooms out of the + button", "zoom" in played, played)
+        win.close_tab(nt)
+        yield 300
+        fx_cls.play = orig_play
+
+        study = next(s_ for s_ in app.spaces if s_.id == "study")
+        win.space_btns["study"].set_active(True)
+        yield 160
+        wiping = win.wipe.get_visible()
+        shot(win, os.path.join(out, "12-space-wipe.png"))
+        yield 900
+        check("Study turns the browser blue, with a sweep", wiping and win.accent == kbmod.hex_rgb("#3B82F6"),
+              (wiping, win.accent))
+        study.d["wallpaper"] = os.path.join(os.environ.get("KURO_TEST_WWW", out), "wall2.ppm")
+        win._space_changed(study)
+        yield 1200
+        check("a Space can have its own picture behind the bar", win.look.uri == study.d["wallpaper"]
+              and win.look.texture is not None, win.look.uri)
+        shot(win, os.path.join(out, "13-study-space.png"))
+        win.space_btns["personal"].set_active(True)
+        yield 1200
+        check("back in Personal it's red again", win.accent == kbmod.hex_rgb("#E11D2E"), win.accent)
+        win.select(tab)
+        yield 500
+
+        win.moon_btn.set_active(True)
+        yield 1200
+        box = []
+        js(tab.view, "getComputedStyle(document.documentElement).filter", box)
+        yield 400
+        check("moon makes the site dark", box and "invert" in box[0] and "127.0.0.1" in app.conf["dark_sites"], box)
+        shot(win, os.path.join(out, "14-dark.png"))
+        win.moon_btn.set_active(False)
+        yield 800
+        box = []
+        js(tab.view, "getComputedStyle(document.documentElement).filter", box)
+        yield 400
+        check("moon off brings the colours back", box == ["none"], box)
+
+        win.zap_btn.set_active(True)
+        yield 600
+        js(tab.view, "(()=>{const r=document.querySelector('h1').getBoundingClientRect();"
+                     "const o={bubbles:true,clientX:r.left+5,clientY:r.top+5};"
+                     "document.dispatchEvent(new MouseEvent('mousemove',o));"
+                     "document.querySelector('h1').dispatchEvent(new MouseEvent('click',o));return 'ok'})()", [])
+        yield 1200
+        zl = app.conf["zaps"].get("127.0.0.1", [])
+        check("Zap remembers what was clicked", zl == ["h1"], zl)
+        js(tab.view, "document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));'ok'", [])
+        yield 600
+        check("Esc ends Zap", not win.zap_btn.get_active())
+        tab.view.reload()
+        yield 2000
+        box = []
+        js(tab.view, "getComputedStyle(document.querySelector('h1')).display", box)
+        yield 400
+        check("zapped things stay hidden after a reload", box == ["none"], box)
+        win.unzap("127.0.0.1")
+        app.conf["boosts"]["127.0.0.1"] = "h1 { color: rgb(1, 2, 3) !important; }"
+        win.apply_styles()
+        tab.view.reload()
+        yield 2000
+        box = []
+        js(tab.view, "getComputedStyle(document.querySelector('h1')).color + '|' + "
+                     "getComputedStyle(document.querySelector('h1')).display", box)
+        yield 400
+        check("Boost CSS applies, unzap brings it back", box == ["rgb(1, 2, 3)|block"], box)
+        app.conf["boosts"].clear()
+        win.apply_styles()
 
         # ---- round 2, batch 2: downloads filed, reader + voice, flashcards, send to phone
         app.conf["sort_downloads"] = True
