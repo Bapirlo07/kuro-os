@@ -56,7 +56,8 @@ export HOME=$T/home XDG_CONFIG_HOME=$T/config XDG_DATA_HOME=$T/data XDG_CACHE_HO
 export XDG_RUNTIME_DIR=$T/run GSETTINGS_BACKEND=memory PULSE_SERVER=unix:/nonexistent
 mutter --headless --wayland --no-x11 --wayland-display $SOCK --virtual-monitor 1600x1000 > $T/mutter.log 2>&1 &
 for _ in \$(seq 40); do [ -S $T/run/$SOCK ] && break; sleep 0.25; done
-export PYTHONFAULTHANDLER=1 WAYLAND_DISPLAY=$SOCK GDK_BACKEND=wayland KURO_BROWSER_HOME=$T/profile KURO_TEST_WWW=$T/www KURO_BROWSER_WALLPAPER=$T/www/wall.ppm KURO_PIPER=$T/bin/piper KURO_STUDY=$T/bin/kuro-study KURO_TIDY=$T/bin/bapirlo-tidy KURO_BROWSER_AUDIO=fakesink KURO_GSCONNECT=os.bapirlo.TestPhone
+export PYTHONFAULTHANDLER=1 WAYLAND_DISPLAY=$SOCK GDK_BACKEND=wayland KURO_BROWSER_HOME=$T/profile KURO_TEST_WWW=$T/www KURO_BROWSER_WALLPAPER=$T/www/wall.ppm KURO_PIPER=$T/bin/piper KURO_STUDY=$T/bin/kuro-study KURO_TIDY=$T/bin/bapirlo-tidy KURO_BROWSER_AUDIO=fakesink KURO_GSCONNECT=os.bapirlo.TestPhone KURO_MPRIS_NAME=org.mpris.MediaPlayer2.KuroTest KURO_LISTS_DELAY=2
+echo -n kuro-test | gnome-keyring-daemon --unlock --components=secrets > /dev/null 2>&1   # a throwaway keyring
 "$TOP/apps/browser/kuro-browser" --selftest "$OUT"
 IN
 setsid dbus-run-session -- bash "$T/inner" > "$T/run.log" 2>&1 &

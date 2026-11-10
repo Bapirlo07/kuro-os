@@ -68,6 +68,16 @@ def serve(folder):
         f.write(LONG)
     with open(os.path.join(folder, "article.html"), "w") as f:
         f.write(ARTICLE)
+    os.makedirs(os.path.join(folder, "ads"), exist_ok=True)
+    for name, body in (("ads/banner.js", "window.__ad = 'loaded';"),
+                       ("list1.txt", "[Adblock Plus 2.0]\n! test list\n/ads/banner.js\n##.ad-box\n"),
+                       ("adpage.html", "<!doctype html><title>Kuro Ads</title><div class=ad-box>AD</div>"
+                                       "<p class=keep>text</p><script>window.__ad='pending'</script>"
+                                       "<script src='/ads/banner.js' onerror=\"window.__ad='blocked'\"></script>"),
+                       ("login.html", "<!doctype html><title>Kuro Login</title><form id=f onsubmit='event.preventDefault()'>"
+                                      "<input id=u name=user><input id=p type=password><button>Sign in</button></form>")):
+        with open(os.path.join(folder, name), "w") as f:
+            f.write(body)
     with open(os.path.join(folder, "video.html"), "w") as f:
         f.write(VIDEO)
     class Handler(http.server.SimpleHTTPRequestHandler):
@@ -117,6 +127,7 @@ def run(App, out):
     os.makedirs(out, exist_ok=True)
     port = serve(os.environ.get("KURO_TEST_WWW", out))
     base = f"http://127.0.0.1:{port}"
+    os.environ["KURO_LISTS"] = f"{base}/list1.txt"
     res = {}
     app = App()
 
@@ -134,7 +145,7 @@ def run(App, out):
 
     def steps():
         win = app.win
-        yield 2500
+        yield 4000
         tab = win.cur
         check("starts with a new-tab page", tab and (tab.view.get_uri() or "").startswith("kuro://newtab"),
               tab and tab.view.get_uri())
@@ -476,6 +487,138 @@ def run(App, out):
         check("Boost CSS applies, unzap brings it back", box == ["rgb(1, 2, 3)|block"], box)
         app.conf["boosts"].clear()
         win.apply_styles()
+
+        # ---- round 2, batch 4: block lists, media → Island, auto-PiP, grid, keyring sign-ins
+        conv = os.path.join(app.lists_dir(), "converted.json")
+        check("block lists fetched and converted", os.path.exists(conv), app.lists_status())
+        tab.load(base + "/adpage.html")
+        yield 2500
+        box = []
+        js(tab.view, "window.__ad + '|' + getComputedStyle(document.querySelector('.ad-box')).display + '|' + "
+                     "getComputedStyle(document.querySelector('.keep')).display", box)
+        yield 400
+        check("list rules block and hide (EasyList style)", box == ["blocked|none|block"], box)
+
+        from gi.repository import Gio as _Gio
+
+        got = {}
+
+        def ask(prop):            # async: the player lives in this same process, so a blocking call would deadlock
+            def done(c, r):
+                try:
+                    got[prop] = c.call_finish(r).unpack()[0]
+                except GLib.Error as e:
+                    got[prop] = f"error: {e.message}"
+            got.pop(prop, None)
+            _Gio.bus_get_sync(_Gio.BusType.SESSION, None).call(
+                "org.mpris.MediaPlayer2.KuroTest", "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties",
+                "Get", GLib.Variant("(ss)", ("org.mpris.MediaPlayer2.Player", prop)), None,
+                _Gio.DBusCallFlags.NONE, 3000, None, done)
+
+        def mpris(prop):
+            return got.get(prop, "error: no answer")
+
+        def mpris_call(method):
+            _Gio.bus_get_sync(_Gio.BusType.SESSION, None).call(
+                "org.mpris.MediaPlayer2.KuroTest", "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", method,
+                None, None, _Gio.DBusCallFlags.NONE, 3000, None, None)
+        if os.path.exists(os.path.join(os.environ.get("KURO_TEST_WWW", out), "clip.webm")):
+            vt = win.new_tab(base + "/video.html")
+            for _ in range(20):
+                yield 1000
+                if win.media.tab is vt and (win.media.meta or {}).get("playing"):
+                    break
+            ask("PlaybackStatus")
+            ask("Metadata")
+            yield 800
+            st, md = mpris("PlaybackStatus"), mpris("Metadata")
+            check("playing video shows up as a media player (Island, media keys)", st == "Playing"
+                  and isinstance(md, dict) and md.get("xesam:title") == "Kuro Video", (st, md))
+            mpris_call("PlayPause")
+            yield 1500
+            ask("PlaybackStatus")
+            yield 500
+            check("media keys pause the video", mpris("PlaybackStatus") == "Paused", mpris("PlaybackStatus"))
+            mpris_call("Play")
+            yield 1500
+            before = (win.media.tab is vt, dict(win.media.meta or {}), win.cur is vt)
+            win.select(tab)
+            yield 2500
+            check("switching away pops the playing video out (auto-PiP)", vt.pip is not None, before)
+            if vt.pip:
+                vt.pip.close()
+                yield 600
+            vt.load(base + "/page.html")
+            yield 1500
+            check("a page change ends its media", not win.media.playing_video(vt)
+                  and not (win.media.meta or {}).get("playing"), win.media.meta)
+            win.close_tab(vt)
+            yield 5500
+            ask("PlaybackStatus")
+            yield 1000
+            check("player goes away with its tab", str(mpris("PlaybackStatus")).startswith("error"),
+                  mpris("PlaybackStatus"))
+        else:
+            check("media player (skipped: no test clip)", True)
+
+        win.select(tab)
+        win.set_grid(4)
+        yield 1200
+        xs = sorted({(round(t.holder.compute_point(win.deck, kbmod.point(0, 0))[1].x),
+                      round(t.holder.compute_point(win.deck, kbmod.point(0, 0))[1].y)) for t in win.panes})
+        check("four pages at once in a 2×2 grid", len(win.panes) == 4 and len(xs) == 4
+              and all(t.holder.get_visible() for t in win.panes), xs)
+        shot(win, os.path.join(out, "15-grid.png"))
+        other = win.panes[3]
+        win.put_in_slot(other, 0, False)
+        yield 400
+        check("dropping a tab on a slot puts it there", win.left is other and len(win.panes) == 4)
+        win.set_grid(1)
+        yield 600
+        check("back to one page", len(win.panes) == 1 and not win.split_btn.get_active())
+        win.select(tab)
+        yield 300
+
+        tab.load(base + "/login.html")
+        yield 2000
+        js(tab.view, "document.getElementById('u').value='kuro';document.getElementById('p').value='s3cret!';"
+                     "document.getElementById('f').requestSubmit();'ok'", [])
+        yield 1500
+        dlg = getattr(win, "_login_dlg", None)
+        check("signing in offers to keep the password", dlg is not None and "Keep" in (dlg.get_heading() or ""),
+              dlg and dlg.get_heading())
+        if dlg:
+            dlg.emit("response", "save")
+            dlg.force_close()
+        yield 2000
+        found = []
+        kbmod.Logins.users(f"{base}", "personal", found.extend)
+        yield 800
+        check("password kept in GNOME Keyring for this Space", found == ["kuro"], found)
+        tab.view.reload()
+        yield 2500
+        check("🔑 shows in the address box", win.address.get_icon_name(Gtk.EntryIconPosition.SECONDARY)
+              == "dialog-password-symbolic")
+        win.fill_login(tab, base, "kuro")
+        yield 1200
+        box = []
+        js(tab.view, "document.getElementById('u').value + '|' + document.getElementById('p').value", box)
+        yield 400
+        check("clicking 🔑 fills the sign-in", box == ["kuro|s3cret!"], box)
+        win._login_dlg = None
+        win.space_btns["private"].set_active(True)
+        yield 1000
+        pt = win.cur
+        pt.load(base + "/login.html")
+        yield 2000
+        js(pt.view, "document.getElementById('u').value='p';document.getElementById('p').value='x';"
+                    "document.getElementById('f').requestSubmit();'ok'", [])
+        yield 1500
+        check("Private never offers to keep passwords", getattr(win, "_login_dlg", None) is None)
+        win.space_btns["personal"].set_active(True)
+        yield 1000
+        win.select(tab)
+        yield 300
 
         # ---- round 2, batch 2: downloads filed, reader + voice, flashcards, send to phone
         app.conf["sort_downloads"] = True

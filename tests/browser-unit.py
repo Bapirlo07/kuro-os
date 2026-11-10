@@ -122,6 +122,43 @@ eq("--acc:#3B82F6" in kb.page("t", "b", "#3B82F6") and "--acc:</style>" not in k
    "Kuro pages take the Space colour, and only a real colour")
 eq(kb.SPACE_ACCENTS, {"personal": "#E11D2E", "study": "#3B82F6", "private": "#8B5CF6"}, "Space colours")
 
+# round 2, batch 4
+import kuro_adblock as ab  # noqa: E402
+sample = """[Adblock Plus 2.0]
+! comment
+||ads.example.com^
+||track.example.net^$third-party,script
+@@||ads.example.com/ok.js
+/banner/*/ad.gif|
+|https://x.test/pop$popup
+||regex.test^$csp=script-src 'none'
+/^https?:\\/\\/evil/
+##.ad-box
+##div[id^="ad-"]
+##.x:has(.y)
+news.example.com##.sponsor
+example.org#@#.ad-box
+##.ad-box2
+"""
+arules, doms = ab.convert(sample)
+eq([r["action"]["type"] for r in arules][-1], "ignore-previous-rules", "exceptions come last")
+eq(any("|" in r["trigger"]["url-filter"] for r in arules), False, "no alternation in WebKit regexes")
+eq(any("csp" in json.dumps(r) or "evil" in json.dumps(r) for r in arules), False, "unsupported filters skipped")
+gen = [r for r in arules if r["action"]["type"] == "css-display-none" and r["trigger"].get("if-domain") is None]
+eq(gen[0]["action"]["selector"], '.ad-box, div[id^="ad-"], .ad-box2', "generic hiding grouped, :has skipped")
+eq(doms, ["ads.example.com"], "outright-blocked domains collected")
+eq(ab.blocked_domain("cdn.ads.example.com", set(doms)), True, "subdomain of a blocked domain")
+import re as _re  # noqa: E402
+eq(all(_re.compile(r["trigger"]["url-filter"]) for r in arules), True, "every url-filter is a real regex")
+eq(kb.grid_rects(3, 100, 50, 0), [(0, 0, 50, 50), (50, 0, 50, 25.0), (50, 25.0, 50, 25.0)], "grid of three")
+eq(len(kb.grid_rects(4, 100, 100)), 4, "grid of four")
+eq((kb.login_origin("https://Acc.Example.com/login?x"), kb.login_origin("http://example.com/"),
+    kb.login_origin("http://127.0.0.1:8000/a")), ("https://acc.example.com", None, "http://127.0.0.1:8000"),
+   "sign-ins only on https (or this machine)")
+tmd = kb.TrackerMatch([], ["doubleclick.net"])
+eq((tmd.blocked("https://x.doubleclick.net/a.js", "news.com"), tmd.blocked("https://doubleclick.net/", "doubleclick.net")),
+   (True, False), "list domains counted only as third parties")
+
 from gi.repository import GLib, WebKit  # noqa: E402
 
 loop = GLib.MainLoop()
@@ -141,6 +178,10 @@ store.save("t", GLib.Bytes.new(json.dumps(kb.shield_rules(rules, ["x.com"])).enc
 GLib.timeout_add_seconds(30, loop.quit)
 loop.run()
 eq(result, {"ok": True}, "blocklist compiles in WebKit")
+result.clear()
+store.save("t2", GLib.Bytes.new(json.dumps(ab.convert(sample)[0]).encode()), None, saved)
+loop.run()
+eq(result, {"ok": True}, "converted EasyList-style rules compile in WebKit")
 # KuroLink against the real Kuro Bar schema (memory backend): 2026-11-10 it crashed on start because
 # Gio.Settings has no .settings_schema attribute (only .props.settings_schema) and no test had the schema.
 import subprocess  # noqa: E402
