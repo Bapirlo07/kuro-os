@@ -2166,8 +2166,9 @@ class Speaker:
 
     @staticmethod
     def piper():
-        return os.environ.get("KURO_PIPER") or GLib.find_program_in_path("piper") or \
-            GLib.find_program_in_path("piper-tts")
+        # piper-tts first: plain "piper" can also be the gaming-mouse settings app of the same name
+        return os.environ.get("KURO_PIPER") or GLib.find_program_in_path("piper-tts") or \
+            GLib.find_program_in_path("piper")
 
     @staticmethod
     def voice():
@@ -3794,10 +3795,10 @@ class BrowserWindow(Adw.ApplicationWindow):
         if missing == "piper":
             dlg = Adw.AlertDialog(heading="Read aloud needs Piper",
                                   body="Piper is the offline voice. Install it once in a terminal:\n\n"
-                                       "paru -S piper-tts\n\nthen press ▶ again.")
+                                       "paru -S piper-tts-bin\n\nthen press ▶ again.")
             dlg.add_response("copy", "Copy the command")
             dlg.add_response("ok", "OK")
-            dlg.connect("response", lambda _d, r: r == "copy" and self.get_clipboard().set("paru -S piper-tts"))
+            dlg.connect("response", lambda _d, r: r == "copy" and self.get_clipboard().set("paru -S piper-tts-bin"))
             dlg.present(self)
             return
         dlg = Adw.AlertDialog(heading="Download the voice?",
