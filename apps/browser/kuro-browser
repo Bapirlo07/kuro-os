@@ -192,7 +192,7 @@ class KuroLink(GObject.Object):
         self.forced = None   # selftest: (on, end)
         self.study = None
         self.bar = ext_settings("bapirlo-bar@bapirlo-os", "org.gnome.shell.extensions.bapirlo-bar")
-        if self.bar and self.bar.settings_schema.has_key("focus-phase"):
+        if self.bar and self.bar.props.settings_schema.has_key("focus-phase"):
             self.bar.connect("changed::focus-phase", lambda *_: self.emit("focus-changed"))
         else:
             self.bar = None
@@ -207,7 +207,7 @@ class KuroLink(GObject.Object):
     def focus_end(self):
         if self.forced is not None:
             return self.forced[1]
-        return self.bar.get_int64("focus-end") if self.bar and self.bar.settings_schema.has_key("focus-end") else 0
+        return self.bar.get_int64("focus-end") if self.bar and self.bar.props.settings_schema.has_key("focus-end") else 0
 
     def force(self, on, end=0):
         self.forced = (on, end)

@@ -74,5 +74,25 @@ store.save("t", GLib.Bytes.new(json.dumps(kb.shield_rules(rules, ["x.com"])).enc
 GLib.timeout_add_seconds(30, loop.quit)
 loop.run()
 eq(result, {"ok": True}, "blocklist compiles in WebKit")
+# KuroLink against the real Kuro Bar schema (memory backend): 2026-11-10 it crashed on start because
+# Gio.Settings has no .settings_schema attribute (only .props.settings_schema) and no test had the schema.
+import subprocess  # noqa: E402
+from gi.repository import Gio  # noqa: E402
+sd = tempfile.mkdtemp()
+subprocess.run(["glib-compile-schemas", "--targetdir", sd,
+                os.path.join(os.path.dirname(SRC), "../../bar/bapirlo-bar@bapirlo-os/schemas")], check=True)
+src = Gio.SettingsSchemaSource.new_from_directory(sd, None, False)
+bar = Gio.Settings.new_full(src.lookup("org.gnome.shell.extensions.bapirlo-bar", False),
+                            Gio.memory_settings_backend_new(), None)
+kb.ext_settings = lambda *a: bar
+link = kb.KuroLink()
+eq(link.bar is bar, True, "KuroLink keeps the Kuro Bar settings")
+eq(link.focus_on(), bar.get_string("focus-phase") == "focus", "KuroLink reads focus-phase")
+link.focus_end()
+seen = []
+link.connect("focus-changed", lambda *_: seen.append(1))
+bar.set_string("focus-phase", "focus")
+eq(link.focus_on(), True, "KuroLink sees focus start")
+eq(len(seen) >= 1, True, "KuroLink emits focus-changed")
 print("browser unit tests:", "FAILED" if fails else "ok")
 sys.exit(1 if fails else 0)
