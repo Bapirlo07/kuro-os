@@ -665,7 +665,7 @@ Plug the screen in. The top bar and dock (and overview, notifications, Dynamic I
 Kuro OS's own web browser (app grid: **Kuro Browser**, or `~/bapirlo-os/apps/browser/kuro-browser URL`). Install with `bash ~/bapirlo-os/3700-browser.sh`, remove with `… restore`.
 
 - **Sidebar:** address bar at the top (type an address or words to search; history suggestions appear underneath), pinned tabs, then tabs. Right-click a tab for pin, split, duplicate, picture-in-picture, move to another Space, close. Middle-click closes.
-- **Spaces** (bottom of the sidebar, Alt+1…3): 🏠 Personal, 📚 Study, 🕶 Private. Each has its own cookies and logins. Private keeps nothing, and the menu → "Clear the Private space" wipes it.
+- **Spaces** (bottom of the sidebar, Alt+1…3): 🏠 Personal, 📚 Study, 🕶 Private. Each has its own cookies, logins and site permissions (camera, location…). Private keeps no history, cookies or logins, and the menu → "Clear the Private space" wipes it. Files you download in Private still stay in Downloads, like in every browser's private mode.
 - **Privacy:** trackers and ads are blocked. The shield button in the top bar turns blocking off for one site and remembers that. Third-party cookies are off, plain http sites are tried over https first, and window titles show the page title, so Kuro Privacy Screen frosts banking and password tabs by itself.
 - **Split view:** Ctrl+Shift+S, or right-click a tab → Open in split. Click a side to control it.
 - **Picture-in-picture:** Ctrl+Shift+P or the ▣ button. The video moves into a small window that stays on top. Close it (or "Bring it back") and the video goes back to its tab.

@@ -2,6 +2,11 @@
 
 Newest first. One entry per piece of work: date, agent, branch, what changed and what the user will notice.
 
+## 2026-11-10, Claude, claude/browser-review-fixes (Codex C29)
+You will notice: in Kuro Browser, saying "Allow" to a site's camera, microphone, location or notifications now only counts in that Space. The same site in Private (or another Space) asks again. Downloads started in Private say they stay in Downloads, and the app and manual no longer claim Private "keeps nothing": it keeps no history, cookies or logins, but files you download are yours to keep, like in any browser's private mode.
+
+Under the hood: permission answers are keyed by (Space, site, permission). `unique_path` now reserves the download name by creating the empty file itself (`O_CREAT|O_EXCL|O_NOFOLLOW`) and skips any existing name, dangling symlinks included, so a planted symlink can't send a download outside Downloads. WebKit is then allowed to overwrite that empty file. Tests: `browser-unit.py` adds the symlink and `..` cases; `browser-selftest.sh` now has 24 checks, including a real download past a planted symlink and a real Allow in Personal that Private doesn't inherit.
+
 ## 2026-11-10, Claude, claude/kuro-browser
 You will notice: a new app, **Kuro Browser**, in the app grid once `bash ~/bapirlo-os/3700-browser.sh` has run. It's Kuro OS's own web browser: tabs down the side like Arc, three Spaces at the bottom (🏠 Personal, 📚 Study, 🕶 Private, each with its own logins; Private keeps nothing), tracker and ad blocking with a shield button per site, HTTPS first, split view (Ctrl+Shift+S), picture-in-picture (Ctrl+Shift+P) and focus blocks: while a Kuro Bar focus block runs only your focus sites open (menu → Focus sites…), other tabs wait behind a "Not now." card and come back when the block ends. The new-tab page shows the time and your Lectern day (next class, cards due, next deadline). Chrome stays your default browser; nothing changes unless you open Kuro Browser. Kuro Desk now also pins Kuro Browser's PiP window on top (after a logout).
 

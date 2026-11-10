@@ -50,6 +50,12 @@ d = tempfile.mkdtemp()
 open(os.path.join(d, "f.pdf"), "w").close()
 eq(os.path.basename(kb.unique_path(d, "f.pdf")), "f (1).pdf", "download never overwrites")
 eq(os.path.basename(kb.unique_path(d, "../../etc/passwd")), "passwd", "download name can't escape")
+outside = os.path.join(tempfile.mkdtemp(), "planted")
+os.symlink(outside, os.path.join(d, "evil.txt"))                    # dangling: points outside Downloads
+got = kb.unique_path(d, "evil.txt")
+eq((os.path.basename(got), os.path.lexists(outside)), ("evil (1).txt", False), "dangling symlink is skipped")
+eq(os.path.islink(got) or not os.path.isfile(got), False, "name is reserved as a real empty file")
+eq(os.path.basename(kb.unique_path(d, "..")), "download", "'..' is not a name")
 
 with open(os.path.join(HERE, "..", "apps", "browser", "blocklist.json")) as f:
     rules = json.load(f)
