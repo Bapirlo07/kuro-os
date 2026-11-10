@@ -1,5 +1,5 @@
 // Kuro Desk — picture-in-picture (and Live Captions) always on top.
-// Chrome's (and Firefox's) PiP window and the Live Captions window are made "always on top" and
+// Chrome's, Firefox's and Kuro Browser's PiP window and the Live Captions window are made "always on top" and
 // "on every workspace" as soon as they appear — Wayland apps can't ask for that themselves.
 // Unpin / re-pin any window (PiP included) with Super+Alt+K (mutter toggle-above) or the window
 // menu's "Always on Top"; an unpinned PiP is left alone until it is closed and reopened.
@@ -16,7 +16,7 @@ import Mtk from 'gi://Mtk';
 import {STATE_DIR, readJson, writeJson} from './util.js';
 
 const STATE = GLib.build_filenamev([STATE_DIR, 'pip.json']);
-const BROWSERS = /chrome|chromium|firefox|librewolf|brave|vivaldi|edge|opera/i;
+const BROWSERS = /chrome|chromium|firefox|librewolf|brave|vivaldi|edge|opera|bapirlo\.browser/i;   // last = Kuro Browser
 const PIP_TITLE = /^picture[- ]in[- ]picture$/i;
 
 function kindOf(w) {
