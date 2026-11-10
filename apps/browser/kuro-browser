@@ -76,6 +76,7 @@ DEFAULTS = {
     "bar_wallpaper": True,       # top bar: your wallpaper, blurred, behind it
     "bar_tint": True,            # top bar: tinted with each site's colour
     "bar_autohide": True,        # top bar: slides away while you scroll down a page
+    "sleep_minutes": 20,         # background tabs fall asleep after this long unseen (0 = never)
 }
 
 # --------------------------------------------------------------------------------------------- pure helpers
@@ -192,6 +193,78 @@ def write_json(path, data):
     with open(tmp, "w") as f:
         json.dump(data, f, indent=1)
     os.replace(tmp, path)
+
+
+def fuzzy_score(q, text):
+    """How well TEXT matches what was typed (0 = not at all). Letters must come in order; whole words,
+    word starts and runs of letters score higher."""
+    raw = text or ""
+    q, t = (q or "").lower().strip(), raw.lower()
+    if not q:
+        return 1.0
+    initials = "".join(c.lower() for i, c in enumerate(raw) if c.isalnum() and (
+        i == 0 or not raw[i - 1].isalnum() or (c.isupper() and raw[i - 1].islower())))
+    if len(q) > 1 and " " not in q and initials.startswith(q):
+        return 3.6 - len(t) / 1000
+    if q in t:
+        return 3.0 + (1.0 if t.startswith(q) else 0.5 if (" " + q) in (" " + t) else 0) - len(t) / 1000
+    score, ti, run = 0.0, 0, 0
+    for ch in q:
+        if ch == " ":
+            continue
+        j = t.find(ch, ti)
+        if j < 0:
+            return 0.0
+        run = run + 1 if j == ti else 0
+        score += 1 + run * 0.5 + (1 if j == 0 or not t[j - 1].isalnum() else 0)
+        ti = j + 1
+    return score / (len(q) * 3) - len(t) / 2000
+
+
+def human_bytes(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") or n >= 100 else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def process_tree_rss(root, proc="/proc"):
+    """Memory of process ROOT and everything it started (WebKit's web and network processes). Uses each
+    process's proportional share (Pss), so memory they share is counted once, not once per process."""
+    kids, rss = {}, {}
+    page = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+    try:
+        names = os.listdir(proc)
+    except OSError:
+        return 0
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"{proc}/{name}/stat") as f:
+                st = f.read()
+            with open(f"{proc}/{name}/statm") as f:
+                pages = int(f.read().split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        ppid = int(st[st.rindex(")") + 2:].split()[1])
+        kids.setdefault(ppid, []).append(int(name))
+        rss[int(name)] = pages * page
+    total, todo, seen = 0, [root], set()
+    while todo:
+        pid = todo.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            with open(f"{proc}/{pid}/smaps_rollup") as f:
+                pss = next(int(line.split()[1]) * 1024 for line in f if line.startswith("Pss:"))
+        except (OSError, ValueError, IndexError, StopIteration):
+            pss = rss.get(pid, 0)
+        total += pss
+        todo += kids.get(pid, [])
+    return total
 
 
 def vivid(r, g, b):
@@ -541,6 +614,7 @@ class Space:
         self.session.get_website_data_manager().set_favicons_enabled(True)
         self.session.connect("download-started", lambda _s, dl: app.on_download(dl, self))
         self.tabs = []
+        self.folders = []        # [{"id", "name", "color", "open"}]
         self.current = None
 
 
@@ -556,6 +630,14 @@ class Tab:
         self.trackers = set()    # what the blocklist stopped on this page (shield counter)
         self.seen = set()
         self.icon_key = self.icon_rgb = None
+        self.asleep = False      # web process let go to free memory; back/forward kept in sleep_state
+        self.sleep_state = self.sleep_uri = None
+        self.crashed = False     # its web process died: reload when it's next shown
+        self.related = view is not None   # opened by a page (shares that page's process): never put to sleep
+        self.last_seen = time.monotonic()
+        self.thumb = None        # small picture of the page for the hover preview
+        self.big_thumb = None    # full-size one (page transitions)
+        self.folder = None       # folder id in its Space
         app = win.app
         self.view = view or WebKit.WebView(network_session=space.session, user_content_manager=app.ucm)
         self.view.set_settings(app.wk_settings)
@@ -580,6 +662,7 @@ class Tab:
         v.connect("load-failed", self._failed)
         v.connect("load-failed-with-tls-errors", lambda _v, uri, _c, _e: self._failed(_v, None, uri, None))
         v.connect("permission-request", win.on_permission)
+        v.connect("web-process-terminated", self._terminated)
         focus = Gtk.EventControllerFocus()
         focus.connect("enter", lambda *_: win.on_view_focus(self))
         v.add_controller(focus)
@@ -587,7 +670,65 @@ class Tab:
 
     # -- state
     def uri(self):
+        if self.asleep:
+            return self.sleep_uri or ""
         return self.parked or self.view.get_uri() or self.pending or ""
+
+    def can_sleep(self):
+        v = self.view
+        return (not self.asleep and not self.related and self.pending is None and not self.pip
+                and not v.is_playing_audio() and (v.get_uri() or "").startswith(("http://", "https://"))
+                and self is not self.win.cur and self not in self.win.panes)
+
+    def sleep(self):
+        """Let the page's web process go (frees its memory); waking brings the page and its history back."""
+        if not self.can_sleep():
+            return False
+        self.sleep_state = self.view.get_session_state()
+        self.sleep_uri = self.parked or self.view.get_uri()
+        self.asleep = True
+        self.view.terminate_web_process()
+        self.row.update()
+        return True
+
+    def wake(self):
+        if not self.asleep:
+            return
+        self.asleep = False
+        state, self.sleep_state = self.sleep_state, None
+        if state is not None:
+            self.view.restore_session_state(state)
+            item = self.view.get_back_forward_list().get_current_item()
+            if item is not None:
+                self.view.go_to_back_forward_list_item(item)
+                self.row.update()
+                return
+        self.load(self.sleep_uri or NEWTAB)
+        self.row.update()
+
+    def _terminated(self, view, reason):
+        if self.asleep:
+            return
+        if self is self.win.cur or self in self.win.panes:
+            if reason != WebKit.WebProcessTerminationReason.TERMINATED_BY_API:
+                self.win.toast("That page crashed. Reloading it")
+            GLib.idle_add(lambda: view.reload() and False)
+        else:
+            self.crashed = True
+
+    def capture_thumb(self):
+        """Keep a small picture of the page (hover preview, page transitions)."""
+        if self.asleep or self.pending is not None or not self.holder.get_mapped():
+            return
+
+        def done(view, res):
+            try:
+                tex = view.get_snapshot_finish(res)
+            except GLib.Error:
+                return
+            self.thumb = shrink_texture(self.win, tex, 360)
+            self.big_thumb = tex
+        self.view.get_snapshot(WebKit.SnapshotRegion.VISIBLE, WebKit.SnapshotOptions.NONE, None, done)
 
     def colour(self):
         """The site's own colour for the top bar: its theme-color, else the main colour of its icon."""
@@ -615,7 +756,13 @@ class Tab:
         return self.view.get_title() or self.saved_title or (host_of(self.uri()) or "New tab")
 
     def ensure_loaded(self):
-        if self.pending is not None:
+        self.last_seen = time.monotonic()
+        if self.asleep:
+            self.wake()
+        elif self.crashed:
+            self.crashed = False
+            self.view.reload()
+        elif self.pending is not None:
             url, self.pending = self.pending, None
             self.load(url)
 
@@ -633,6 +780,16 @@ class Tab:
 
     # -- navigation policy
     def _policy(self, view, decision, dtype):
+        if dtype in (WebKit.PolicyDecisionType.NAVIGATION_ACTION, WebKit.PolicyDecisionType.NEW_WINDOW_ACTION):
+            act = decision.get_navigation_action()
+            url = act.get_request().get_uri() or ""
+            if (act.get_modifiers() & Gdk.ModifierType.SHIFT_MASK and act.is_user_gesture()
+                    and act.get_navigation_type() == WebKit.NavigationType.LINK_CLICKED
+                    and url.startswith(("http://", "https://"))):
+                decision.ignore()                 # Shift+click: peek at the link instead
+                self.win.peek(url, self.space)
+                return True
+            return False
         if dtype != WebKit.PolicyDecisionType.RESPONSE or not decision.is_main_frame_main_resource():
             return False
         app = self.win.app
@@ -676,7 +833,9 @@ class Tab:
 
     def _create(self, view, _action):
         new = WebKit.WebView(related_view=view)
+        self.related = True             # shares a web process with the new tab now
         tab = self.win.add_tab(self.space, view=new, after=self, select=False)
+        tab.folder = self.folder
         return tab.view
 
     def destroy(self):
@@ -687,25 +846,55 @@ class Tab:
         self.win.deck.remove(self.holder)
 
 
+FOLDER_COLOURS = ["#E11D2E", "#F59E0B", "#22C55E", "#3B82F6", "#8B5CF6", "#EC4899"]
+
+
+def shrink_texture(win, tex, width):
+    """A copy of TEX at WIDTH pixels wide (previews keep little memory)."""
+    renderer = win.get_renderer() if win else None
+    if renderer is None or tex.get_width() <= width:
+        return tex
+    h = max(1, round(tex.get_height() * width / tex.get_width()))
+    snap = Gtk.Snapshot()
+    snap.append_scaled_texture(tex, Gsk.ScalingFilter.TRILINEAR, rect(0, 0, width, h))
+    node = snap.to_node()
+    return renderer.render_texture(node, rect(0, 0, width, h)) if node else tex
+
+
 class TabRow(Gtk.ListBoxRow):
     def __init__(self, tab):
         super().__init__(css_classes=["kuro-tab"])
         self.tab = tab
         box = Gtk.Box(spacing=8, margin_start=8, margin_end=4, margin_top=5, margin_bottom=5)
+        self.dot = Gtk.Label(use_markup=True, visible=False)
         self.icon = Gtk.Image(pixel_size=16, icon_name="web-browser-symbolic")
         self.spin = Gtk.Spinner(visible=False)
         self.label = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self.zzz = Gtk.Label(label="💤", visible=False, tooltip_text="Asleep: its memory is free. Opens again "
+                                                                     "where you left it")
         self.badge = Gtk.Image(icon_name="audio-volume-high-symbolic", visible=False, css_classes=["dim-label"])
         self.split = Gtk.Image(icon_name="view-dual-symbolic", visible=False, css_classes=["dim-label"])
         close = Gtk.Button(icon_name="window-close-symbolic", css_classes=["flat", "circular", "tab-close"],
                            tooltip_text="Close tab (Ctrl+W)", valign=Gtk.Align.CENTER)
         close.connect("clicked", lambda *_: tab.win.close_tab(tab))
-        for w in (self.icon, self.spin, self.label, self.badge, self.split, close):
+        for w in (self.dot, self.icon, self.spin, self.label, self.zzz, self.badge, self.split, close):
             box.append(w)
         self.set_child(box)
         click = Gtk.GestureClick(button=0)
         click.connect("pressed", self._pressed)
         self.add_controller(click)
+        hover = Gtk.EventControllerMotion()
+        hover.connect("enter", lambda *_: tab.win.preview_later(self))
+        hover.connect("leave", lambda *_: tab.win.preview_cancel(self))
+        self.add_controller(hover)
+        drag = Gtk.DragSource(actions=Gdk.DragAction.MOVE)
+        drag.connect("prepare", lambda *_: (tab.win.preview_cancel(self),
+                                            Gdk.ContentProvider.new_for_value(f"kuro-tab:{id(tab)}"))[1])
+        drag.connect("drag-begin", lambda src, _d: src.set_icon(Gtk.WidgetPaintable.new(self), 20, 14))
+        self.add_controller(drag)
+        drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
+        drop.connect("drop", lambda _t, val, _x, y: tab.win.drop_tab(val, before=tab, after=y > self.get_height() / 2))
+        self.add_controller(drop)
         self.update()
 
     def _pressed(self, gesture, _n, x, y):
@@ -718,18 +907,61 @@ class TabRow(Gtk.ListBoxRow):
     def update(self):
         t, v = self.tab, self.tab.view
         self.label.set_text(t.title())
-        self.set_tooltip_text(f"{t.title()}\n{t.uri()}")
+        self.set_tooltip_text(None)
         fav = v.get_favicon()
         if fav:
             self.icon.set_from_paintable(fav)
         else:
             self.icon.set_from_icon_name("view-pin-symbolic" if t.pinned else "web-browser-symbolic")
-        loading = v.is_loading()
+        loading = v.is_loading() and not t.asleep
         self.spin.set_visible(loading)
         self.spin.set_spinning(loading)
         self.icon.set_visible(not loading)
+        self.zzz.set_visible(t.asleep)
+        if t.asleep:
+            self.add_css_class("asleep")
+        else:
+            self.remove_css_class("asleep")
         self.badge.set_visible(v.is_playing_audio())
-        self.split.set_visible(t.win.right is t)
+        self.split.set_visible(t in t.win.panes[1:])
+
+
+class FolderRow(Gtk.ListBoxRow):
+    """A folder in the sidebar: click to fold it open or shut, drop tabs on it, right-click to change it."""
+
+    def __init__(self, win, space, folder):
+        super().__init__(css_classes=["kuro-folder"], selectable=False, activatable=True)
+        self.win, self.space, self.folder = win, space, folder
+        box = Gtk.Box(spacing=8, margin_start=8, margin_end=8, margin_top=4, margin_bottom=4)
+        self.chev = Gtk.Image(icon_name="go-next-symbolic", css_classes=["chevron"])
+        self.dot = Gtk.Label(use_markup=True)
+        self.name = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, css_classes=["heading"])
+        self.count = Gtk.Label(css_classes=["dim-label", "caption"])
+        for w in (self.chev, self.dot, self.name, self.count):
+            box.append(w)
+        self.set_child(box)
+        click = Gtk.GestureClick(button=3)
+        click.connect("pressed", lambda _g, _n, x, y: win.folder_menu(space, folder, self, x, y))
+        self.add_controller(click)
+        drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
+        drop.connect("enter", lambda *_: (self.add_css_class("drop-here"), Gdk.DragAction.MOVE)[1])
+        drop.connect("leave", lambda *_: self.remove_css_class("drop-here"))
+        drop.connect("drop", lambda _t, val, *_: (self.remove_css_class("drop-here"),
+                                                  win.drop_tab(val, folder=folder["id"]))[1])
+        self.add_controller(drop)
+        self.update()
+
+    def update(self):
+        f = self.folder
+        col = f.get("color") if re.match(r"^#[0-9a-fA-F]{6}$", str(f.get("color", ""))) else FOLDER_COLOURS[0]
+        self.dot.set_markup(f"<span foreground='{col}'>●</span>")
+        self.name.set_text(f.get("name") or "Folder")
+        n = sum(1 for t in self.space.tabs if t.folder == f["id"])
+        self.count.set_text(str(n))
+        if f.get("open", True):
+            self.chev.add_css_class("open")
+        else:
+            self.chev.remove_css_class("open")
 
 
 # --------------------------------------------------------------------------------------------- picture-in-picture
@@ -1207,6 +1439,36 @@ button.hub-app label { font-size: 8.5pt; }
 .split-right { border-left: 4px solid alpha(#E11D2E, 0.35); }
 .pip-bar { padding: 4px; background: linear-gradient(alpha(black, 0.55), transparent); }
 popover.suggest listview, popover.suggest list { background: transparent; }
+list.tabs > row.kuro-tab.in-folder { margin-left: 24px; }
+row.kuro-tab.asleep label { opacity: .55; }
+row.kuro-tab.asleep image { opacity: .45; }
+row.kuro-folder { border-radius: 10px; margin: 2px 6px 0; transition: background-color 200ms ease; }
+row.kuro-folder:hover { background-color: alpha(currentColor, .06); }
+row.kuro-folder.drop-here { background-color: alpha(#E11D2E, .22); }
+image.chevron { transition: -gtk-icon-transform 220ms cubic-bezier(.2,.8,.2,1); -gtk-icon-size: 12px; }
+image.chevron.open { -gtk-icon-transform: rotate(90deg); }
+popover.tab-preview > contents { padding: 8px; border-radius: 16px; }
+picture.preview-pic { border-radius: 10px; }
+button.ram { padding: 2px 8px; border-radius: 999px; }
+button.ram.ram-warn label { color: #E5A50A; }
+button.ram.ram-high label { color: #FF4655; font-weight: 800; }
+dialog.kuro-palette sheet, dialog.kuro-palette floating-sheet { border-radius: 22px; }
+entry.palette-entry, searchentry.palette-entry { min-height: 44px; font-size: 13pt; border-radius: 14px; }
+list.palette-list { background: transparent; }
+list.palette-list > row { border-radius: 12px; margin: 1px 0; }
+list.palette-list > row:selected { background-color: alpha(#E11D2E, .22); }
+.palette-kind { font-size: 8pt; font-weight: 800; letter-spacing: 1px; padding: 2px 8px; border-radius: 999px;
+                background-color: alpha(currentColor, .08); }
+.palette-kind.kind-tab { color: #FF4655; } .palette-kind.kind-app { color: #8B5CF6; }
+.palette-kind.kind-action { color: #3B82F6; } .palette-kind.kind-history { color: #22C55E; }
+row.palette-row { animation: hub-in 240ms cubic-bezier(.2,.8,.2,1) backwards; }
+row.pal-d1 { animation-delay: 20ms; } row.pal-d2 { animation-delay: 40ms; } row.pal-d3 { animation-delay: 60ms; }
+row.pal-d4 { animation-delay: 80ms; } row.pal-d5 { animation-delay: 100ms; } row.pal-d6 { animation-delay: 120ms; }
+row.pal-d7 { animation-delay: 140ms; }
+.peek-scrim { background-color: alpha(black, .35); }
+.peek-card { border-radius: 20px; background-color: @window_bg_color;
+             box-shadow: 0 18px 60px alpha(black, .45), 0 0 0 1px alpha(#FF4655, .35); }
+.peek-head { padding: 6px 8px 6px 14px; }
 """
 
 
@@ -1249,6 +1511,9 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.tab_list = Gtk.ListBox(css_classes=["tabs"])
         for lb in (self.pinned_list, self.tab_list):
             lb.connect("row-selected", self._row_selected)
+        self.tab_list.connect("row-activated", self._row_activated)
+        loose = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)    # dropped below the tabs: no folder
+        loose.connect("drop", lambda _t, val, *_: self.drop_tab(val, folder=None))
         self.pinned_label = Gtk.Label(label="PINNED", xalign=0, css_classes=["section"])
         new_btn = Gtk.Button(css_classes=["flat"], margin_start=6, margin_end=6)
         nb = Gtk.Box(spacing=8, margin_start=2)
@@ -1262,6 +1527,9 @@ class BrowserWindow(Adw.ApplicationWindow):
         tabs_box.append(Gtk.Label(label="TABS", xalign=0, css_classes=["section"]))
         tabs_box.append(new_btn)
         tabs_box.append(self.tab_list)
+        tail = Gtk.Box(vexpand=True)            # empty space under the tabs takes drops too
+        tail.add_controller(loose)
+        tabs_box.append(tail)
         scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER, child=tabs_box)
 
         self.spaces_box = Gtk.Box(spacing=4, margin_start=8, margin_end=6, margin_top=6, margin_bottom=8)
@@ -1277,6 +1545,13 @@ class BrowserWindow(Adw.ApplicationWindow):
             self.spaces_box.append(b)
             self.space_btns[sp.id] = b
         self.spaces_box.append(Gtk.Box(hexpand=True))
+        self.ram_lbl = Gtk.Label(css_classes=["caption"])
+        rb = Gtk.Box(spacing=4)
+        rb.append(Gtk.Image(icon_name="memory-symbolic", pixel_size=14))
+        rb.append(self.ram_lbl)
+        self.ram_btn = Gtk.Button(child=rb, css_classes=["flat", "ram"])
+        self.ram_btn.connect("clicked", lambda *_: self.sleep_now())
+        self.spaces_box.append(self.ram_btn)
         self.spaces_box.append(self._menu_button())
 
         side_head = Adw.HeaderBar(show_end_title_buttons=False, show_start_title_buttons=False)
@@ -1344,7 +1619,7 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.findbar = Gtk.SearchBar(child=self.find_entry, show_close_button=True)
         self.findbar.connect_entry(self.find_entry)
         self.findbar.connect("notify::search-mode-enabled", self._find_mode)
-        over = Gtk.Overlay(child=self.deck)
+        over = self.over = Gtk.Overlay(child=self.deck)
         over.add_overlay(self.ember)
         cbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         cbox.append(self.findbar)
@@ -1368,6 +1643,10 @@ class BrowserWindow(Adw.ApplicationWindow):
         self._actions()
         app.link.connect("focus-changed", lambda *_: self.on_focus_changed())
         self.look.load()
+        self.peek_parts = None
+        self.pal = None
+        self._timers = [GLib.timeout_add_seconds(60, self.sleep_check), GLib.timeout_add_seconds(5, self.update_ram)]
+        self.connect("map", lambda *_: self.update_ram())
 
     # ---------------------------------------------------------------- actions & keys
     def _actions(self):
@@ -1399,6 +1678,10 @@ class BrowserWindow(Adw.ApplicationWindow):
             "downloads": (lambda: Gtk.FileLauncher.new(Gio.File.new_for_path(self.app.downloads_dir()))
                           .launch(self, None, None), []),
             "pin": (lambda: self.cur and self.toggle_pin(self.cur), ["<Control><Shift>d"]),
+            "palette": (self.palette, ["<Control>k", "<Control><Shift>a"]),
+            "mute": (lambda: self.cur and self.cur.view.set_is_muted(not self.cur.view.get_is_muted()),
+                     ["<Control>m"]),
+            "sleep-now": (self.sleep_now, []),
         }
         sc = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         for name, (cb, keys) in acts.items():
@@ -1408,6 +1691,9 @@ class BrowserWindow(Adw.ApplicationWindow):
             for k in keys:
                 sc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(k),
                                                  Gtk.NamedAction.new("win." + name)))
+        for key, cb in (("Escape", self.close_peek), ("<Control>Return", self.keep_peek)):
+            sc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(key), Gtk.CallbackAction.new(
+                lambda *_a, cb=cb: bool(self.peek_parts) and (cb() or True))))
         for i in range(1, 10):
             sc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(f"<Control>{i}"),
                                              Gtk.CallbackAction.new(lambda *_a, i=i: self.nth_tab(i) or True)))
@@ -1432,7 +1718,9 @@ class BrowserWindow(Adw.ApplicationWindow):
 
     def _menu_button(self):
         menu = Gio.Menu()
+        menu.append("Command palette  (Ctrl+K)", "win.palette")
         menu.append("Pin / unpin tab", "win.pin")
+        menu.append("Put background tabs to sleep", "win.sleep-now")
         menu.append("Focus sites…", "win.focus-sites")
         menu.append("Open downloads", "win.downloads")
         menu.append("Clear the Private space", "win.clear-private")
@@ -1561,8 +1849,10 @@ class BrowserWindow(Adw.ApplicationWindow):
         tab = Tab(self, space, url=url, title=title, pinned=pinned, view=view)
         idx = space.tabs.index(after) + 1 if after in space.tabs else len(space.tabs)
         space.tabs.insert(idx, tab)
+        if after is not None and after in space.tabs:
+            tab.folder = after.folder
         if space is self.space:
-            self._insert_row(tab)
+            self.rebuild_rows()
         if select:
             if space is not self.space:
                 self.space_btns[space.id].set_active(True)
@@ -1570,11 +1860,518 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.app.save_session()
         return tab
 
-    def _insert_row(self, tab):
-        lb = self.pinned_list if tab.pinned else self.tab_list
-        same = [t for t in self.space.tabs if t.pinned == tab.pinned]
-        lb.insert(tab.row, same.index(tab))
-        self.pinned_label.set_visible(any(t.pinned for t in self.space.tabs))
+    def rebuild_rows(self):
+        """Lay out the sidebar for the current Space: pinned tabs, then folders (with their tabs when open),
+        then loose tabs."""
+        sp = self.space
+        for lb in (self.pinned_list, self.tab_list):
+            while (r := lb.get_row_at_index(0)) is not None:
+                lb.remove(r)
+        ids = {f["id"] for f in sp.folders}
+        for t in sp.tabs:
+            if t.folder not in ids:
+                t.folder = None
+        for t in sp.tabs:
+            if t.pinned:
+                t.row.remove_css_class("in-folder")
+                self.pinned_list.append(t.row)
+        for f in sp.folders:
+            fr = FolderRow(self, sp, f)
+            self.tab_list.append(fr)
+            for t in sp.tabs:
+                if not t.pinned and t.folder == f["id"]:
+                    t.row.add_css_class("in-folder")
+                    if f.get("open", True) or t is self.cur:
+                        self.tab_list.append(t.row)
+        for t in sp.tabs:
+            if not t.pinned and t.folder is None:
+                t.row.remove_css_class("in-folder")
+                self.tab_list.append(t.row)
+        self.pinned_label.set_visible(any(t.pinned for t in sp.tabs))
+        row = self.cur.row if self.cur and self.cur.space is sp else None
+        for lb in (self.pinned_list, self.tab_list):
+            if row is not None and row.get_parent() is lb:
+                lb.select_row(row)
+
+    # ---------------------------------------------------------------- folders
+    def _row_activated(self, _lb, row):
+        if isinstance(row, FolderRow):
+            row.folder["open"] = not row.folder.get("open", True)
+            self.rebuild_rows()
+            self.app.save_session()
+
+    def new_folder(self, space, name, color=None, tabs=()):
+        used = {f.get("color") for f in space.folders}
+        color = color or next((c for c in FOLDER_COLOURS if c not in used), FOLDER_COLOURS[len(space.folders) % 6])
+        f = {"id": f"f{int(time.time() * 1000) % 10**10}{len(space.folders)}", "name": name[:40] or "Folder",
+             "color": color, "open": True}
+        space.folders.append(f)
+        for t in tabs:
+            t.folder = f["id"]
+        if space is self.space:
+            self.rebuild_rows()
+        self.app.save_session()
+        return f
+
+    def ask_folder_name(self, title, initial, done):
+        dlg = Adw.AlertDialog(heading=title)
+        entry = Gtk.Entry(text=initial, activates_default=True)
+        dlg.set_extra_child(entry)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("ok", "OK")
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("ok")
+        dlg.connect("response", lambda _d, r: r == "ok" and entry.get_text().strip() and done(entry.get_text().strip()))
+        dlg.present(self)
+
+    def lectern_modules(self):
+        """[(code, title, colour)] from Lectern's modules (read only)."""
+        path = os.path.join(GLib.get_user_config_dir(), "Lectern", "data", "modules.json")
+        try:
+            with open(path) as f:
+                mods = json.load(f)
+        except (OSError, ValueError):
+            return []
+        out = []
+        for m in mods if isinstance(mods, list) else []:
+            if isinstance(m, dict) and m.get("code"):
+                col = m.get("color") if re.match(r"^#[0-9a-fA-F]{6}$", str(m.get("color", ""))) else None
+                out.append((str(m["code"]).upper(), str(m.get("title", "")), col))
+        return out
+
+    def popover_menu(self, parent, x, y, items):
+        """A small menu at (x, y) in PARENT. ITEMS: (label, callback) or (label, [sub items]) or None (line)."""
+        pop = Gtk.Popover(has_arrow=False)
+        stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT, vhomogeneous=False,
+                          interpolate_size=True)
+
+        def page(entries, name, back=None):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            if back:
+                b = Gtk.Button(css_classes=["flat"])
+                bb = Gtk.Box(spacing=6)
+                bb.append(Gtk.Image(icon_name="go-previous-symbolic"))
+                bb.append(Gtk.Label(label=name, xalign=0, css_classes=["heading"]))
+                b.set_child(bb)
+                b.connect("clicked", lambda *_: stack.set_visible_child_name(back))
+                box.append(b)
+            for i, it in enumerate(entries):
+                if it is None:
+                    box.append(Gtk.Separator(margin_top=3, margin_bottom=3))
+                    continue
+                label, what = it
+                b = Gtk.Button(css_classes=["flat"])
+                row = Gtk.Box(spacing=6)
+                row.append(Gtk.Label(label=label, xalign=0, hexpand=True, use_markup=label.startswith("<")))
+                if isinstance(what, list):
+                    row.append(Gtk.Image(icon_name="go-next-symbolic"))
+                    sub = f"{name}/{i}"
+                    page(what, sub, back=name)
+                    b.connect("clicked", lambda _b, sub=sub: stack.set_visible_child_name(sub))
+                else:
+                    b.connect("clicked", lambda _b, cb=what: (pop.popdown(), cb()))
+                b.set_child(row)
+                box.append(b)
+            stack.add_named(box, name)
+        page(items, "main")
+        stack.set_visible_child_name("main")
+        pop.set_child(stack)
+        pop.set_parent(parent)
+        r = Gdk.Rectangle()
+        r.x, r.y, r.width, r.height = int(x), int(y), 1, 1
+        pop.set_pointing_to(r)
+        pop.connect("closed", lambda p: GLib.idle_add(p.unparent))
+        pop.popup()
+        return pop
+
+    def folder_items(self, tab):
+        sp = tab.space
+        items = [(f"<span foreground='{f['color']}'>●</span>  {GLib.markup_escape_text(f['name'])}",
+                  lambda f=f: self.set_folder(tab, f["id"])) for f in sp.folders if f["id"] != tab.folder]
+        items.append(("New folder…", lambda: self.ask_folder_name(
+            "New folder", "", lambda name: self.new_folder(sp, name, tabs=[tab]))))
+        mods = self.lectern_modules()
+        if mods:
+            items.append(("From a Lectern module", [
+                (f"<span foreground='{c or '#E11D2E'}'>●</span>  {GLib.markup_escape_text(code)}",
+                 lambda code=code, c=c: self.set_folder(tab, self._module_folder(sp, code, c)))
+                for code, _title, c in mods]))
+        if tab.folder:
+            items.append(("Take out of the folder", lambda: self.set_folder(tab, None)))
+        return items
+
+    def _module_folder(self, sp, code, color):
+        f = next((f for f in sp.folders if f.get("name", "").upper() == code), None)
+        return (f or self.new_folder(sp, code, color))["id"]
+
+    def set_folder(self, tab, fid):
+        tab.folder = fid
+        sp = tab.space
+        if fid is not None:      # keep a folder's tabs together, in folder order
+            sp.tabs.remove(tab)
+            last = max((i for i, t in enumerate(sp.tabs) if t.folder == fid), default=None)
+            sp.tabs.insert(last + 1 if last is not None else len(sp.tabs), tab)
+        if sp is self.space:
+            self.rebuild_rows()
+            self.show_tabs()
+        self.app.save_session()
+
+    def folder_menu(self, space, folder, row, x, y):
+        def rename():
+            self.ask_folder_name("Rename folder", folder["name"],
+                                 lambda name: (folder.update(name=name[:40]), self.rebuild_rows(),
+                                               self.app.save_session()))
+
+        def colour(c):
+            folder["color"] = c
+            self.rebuild_rows()
+            self.app.save_session()
+
+        def remove():
+            for t in space.tabs:
+                if t.folder == folder["id"]:
+                    t.folder = None
+            space.folders.remove(folder)
+            self.rebuild_rows()
+            self.app.save_session()
+
+        def close_all():
+            for t in [t for t in space.tabs if t.folder == folder["id"]]:
+                self.close_tab(t)
+            remove()
+        self.popover_menu(row, x, y, [
+            ("Rename…", rename),
+            ("Colour", [(f"<span foreground='{c}'>●●●</span>", lambda c=c: colour(c)) for c in FOLDER_COLOURS]),
+            ("New tab in this folder", lambda: self.set_folder(self.new_tab(space=space), folder["id"])),
+            None,
+            ("Remove the folder (keep its tabs)", remove),
+            ("Close all its tabs", close_all)])
+
+    def tab_by_key(self, key):
+        if not isinstance(key, str) or not key.startswith("kuro-tab:"):
+            return None
+        return next((t for sp in self.app.spaces for t in sp.tabs if f"kuro-tab:{id(t)}" == key), None)
+
+    def drop_tab(self, key, folder=None, before=None, after=False):
+        """A tab dragged in the sidebar: onto a folder (goes in) or onto another tab (moves next to it)."""
+        tab = self.tab_by_key(key)
+        if tab is None or tab is before or tab.space is not self.space:
+            return False
+        sp = tab.space
+        if before is not None:
+            sp.tabs.remove(tab)
+            i = sp.tabs.index(before) + (1 if after else 0)
+            sp.tabs.insert(i, tab)
+            tab.folder, tab.pinned = before.folder, before.pinned
+        else:
+            tab.pinned = False
+            self.set_folder(tab, folder)
+            return True
+        self.rebuild_rows()
+        self.show_tabs()
+        self.app.save_session()
+        return True
+
+    # ---------------------------------------------------------------- command palette
+    PALETTE_ACTIONS = [
+        ("New tab", "new-tab", "Ctrl+T", "tab-new-symbolic"),
+        ("Close tab", "close-tab", "Ctrl+W", "window-close-symbolic"),
+        ("Reopen closed tab", "reopen", "Ctrl+Shift+T", "edit-undo-symbolic"),
+        ("Split view on / off", "split", "Ctrl+Shift+S", "view-dual-symbolic"),
+        ("Picture-in-picture", "pip", "Ctrl+Shift+P", "view-paged-symbolic"),
+        ("Pin / unpin tab", "pin", "Ctrl+Shift+D", "view-pin-symbolic"),
+        ("Find in page", "find", "Ctrl+F", "edit-find-symbolic"),
+        ("Reload", "reload", "Ctrl+R", "view-refresh-symbolic"),
+        ("Mute / unmute tab", "mute", "", "audio-volume-muted-symbolic"),
+        ("Put background tabs to sleep", "sleep-now", "", "weather-clear-night-symbolic"),
+        ("Show / hide sidebar", "sidebar", "Ctrl+Shift+B", "sidebar-show-symbolic"),
+        ("Focus sites…", "focus-sites", "", "security-high-symbolic"),
+        ("Open downloads", "downloads", "", "folder-download-symbolic"),
+        ("Clear the Private space", "clear-private", "", "user-trash-symbolic"),
+        ("Web inspector", "inspector", "F12", "applications-engineering-symbolic"),
+    ]
+
+    @staticmethod
+    def _score(q, text):
+        return fuzzy_score(q, text)
+
+    def palette(self):
+        if getattr(self, "pal", None) is not None:
+            return
+        dlg = self.pal = Adw.Dialog(content_width=640, content_height=470, css_classes=["kuro-palette"])
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        entry = self.pal_entry = Gtk.SearchEntry(placeholder_text="Tabs, history, actions, Kuro apps…",
+                                                 css_classes=["palette-entry"], margin_start=14, margin_end=14,
+                                                 margin_top=14, margin_bottom=8)
+        lst = self.pal_list = Gtk.ListBox(css_classes=["palette-list"], selection_mode=Gtk.SelectionMode.BROWSE)
+        lst.connect("row-activated", lambda _l, r: self._pal_run(r))
+        box.append(entry)
+        box.append(Gtk.ScrolledWindow(child=lst, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                      margin_start=8, margin_end=8, margin_bottom=8))
+        dlg.set_child(box)
+        entry.connect("search-changed", lambda *_: self._pal_fill(entry.get_text()))
+        entry.connect("activate", lambda *_: lst.get_selected_row() and self._pal_run(lst.get_selected_row()))
+        entry.connect("stop-search", lambda *_: dlg.close())
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._pal_key)
+        entry.add_controller(keys)
+        dlg.connect("closed", lambda *_: setattr(self, "pal", None))
+        self._pal_fill("")
+        dlg.present(self)
+        entry.grab_focus()
+
+    def _pal_key(self, _c, key, _code, _state):
+        if key not in (Gdk.KEY_Down, Gdk.KEY_Up):
+            return False
+        lst = self.pal_list
+        row = lst.get_selected_row()
+        i = (row.get_index() if row else -1) + (1 if key == Gdk.KEY_Down else -1)
+        nxt = lst.get_row_at_index(max(0, i))
+        if nxt is not None:
+            lst.select_row(nxt)
+            nxt.grab_focus()
+            self.pal_entry.grab_focus_without_selecting()
+        return True
+
+    def palette_items(self, q):
+        """[(score, kind, title, subtitle, icon, run)] for the command palette."""
+        items = []
+        for title, act, keys, icon in self.PALETTE_ACTIONS:
+            items.append(("Action", title, keys, icon, lambda a=act: self.activate_action("win." + a, None)))
+        for sp in self.app.spaces:
+            for t in sp.tabs:
+                sub = f"{sp.icon} {sp.name}  ·  {host_of(t.uri()) or t.uri()}" + ("  ·  💤" if t.asleep else "")
+                items.append(("Tab", t.title(), sub, "view-paged-symbolic", lambda t=t: self.select(t)))
+        for ai in self.hub_apps():
+            items.append(("App", ai.get_display_name(), ai.get_description() or "", "application-x-executable",
+                          lambda ai=ai: self._launch(ai)))
+        for sp in self.app.spaces:
+            if sp is not self.space:
+                items.append(("Space", f"Go to {sp.name}", sp.icon, "view-grid-symbolic",
+                              lambda sp=sp: self.space_btns[sp.id].set_active(True)))
+        out = []
+        for kind, title, sub, icon, run in items:
+            sc = max(fuzzy_score(q, title), fuzzy_score(q, sub) * 0.6) if q else 1.0
+            if sc > 0:
+                bonus = {"Tab": 0.3, "Action": 0.2, "App": 0.1}.get(kind, 0) if q else 0
+                out.append((sc + bonus, kind, title, sub, icon, run))
+        if q and self.app.history and not self.space.private:
+            for url, title in self.app.history.search(q, 6):
+                out.append((0.9, "History", title or url, url, "document-open-recent-symbolic",
+                            lambda u=url: self.open_text(u, new=True)))
+        if q:
+            url = to_url(q, self.app.conf["search"])
+            is_search = url and url.startswith(self.app.conf["search"].split("%s")[0])
+            out.append((0.05, "Web", f"Search the web for “{q}”" if is_search else f"Open {url}", "",
+                        "system-search-symbolic", lambda: self.open_text(q, new=True)))
+        out.sort(key=lambda r: -r[0])
+        return out[:40] if q else [r for r in out if r[1] in ("Tab", "Action")][:30]
+
+    def _pal_fill(self, q):
+        lst = self.pal_list
+        while (r := lst.get_row_at_index(0)) is not None:
+            lst.remove(r)
+        for i, (_sc, kind, title, sub, icon, run) in enumerate(self.palette_items(q.strip())):
+            row = Gtk.ListBoxRow(css_classes=["palette-row"])
+            row.run = run
+            b = Gtk.Box(spacing=12, margin_start=10, margin_end=10, margin_top=7, margin_bottom=7)
+            b.append(Gtk.Image(icon_name=icon, pixel_size=18))
+            t = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+            t.append(Gtk.Label(label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END))
+            if sub:
+                t.append(Gtk.Label(label=sub, xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE,
+                                   css_classes=["dim-label", "caption"]))
+            b.append(t)
+            b.append(Gtk.Label(label=kind, css_classes=["palette-kind", "kind-" + kind.lower()],
+                               valign=Gtk.Align.CENTER))
+            row.set_child(b)
+            if i < 8:
+                row.add_css_class(f"pal-d{i}")
+            lst.append(row)
+        first = lst.get_row_at_index(0)
+        if first is not None:
+            lst.select_row(first)
+
+    def _pal_run(self, row):
+        run = getattr(row, "run", None)
+        if self.pal is not None:
+            self.pal.close()
+        if run:
+            GLib.idle_add(lambda: run() and False)
+
+    # ---------------------------------------------------------------- peek
+    def peek(self, url, space):
+        """A floating card over the page with URL in it: Esc drops it, Ctrl+Enter (or the button) keeps it."""
+        self.close_peek(now=True)
+        app = self.app
+        view = WebKit.WebView(network_session=space.session, user_content_manager=app.ucm)
+        view.set_settings(app.wk_settings)
+        view.set_vexpand(True)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["peek-card"], halign=Gtk.Align.CENTER,
+                       valign=Gtk.Align.CENTER, overflow=Gtk.Overflow.HIDDEN)
+        head = Gtk.Box(spacing=8, css_classes=["peek-head"])
+        title = Gtk.Label(label=host_of(url), xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                          css_classes=["heading"])
+        keep = Gtk.Button(label="Open as tab", css_classes=["pill", "suggested-action", "small"],
+                          tooltip_text="Keep it as a tab (Ctrl+Enter)")
+        close = Gtk.Button(icon_name="window-close-symbolic", css_classes=["flat", "circular"],
+                           tooltip_text="Close (Esc)")
+        head.append(Gtk.Image(icon_name="view-reveal-symbolic", css_classes=["dim-label"]))
+        head.append(title)
+        head.append(keep)
+        head.append(close)
+        card.append(head)
+        card.append(view)
+        scrim = Gtk.Box(css_classes=["peek-scrim"], hexpand=True, vexpand=True)
+        click = Gtk.GestureClick()
+        click.connect("released", lambda *_: self.close_peek())
+        scrim.add_controller(click)
+        view.connect("notify::title", lambda v, _p: title.set_text(v.get_title() or host_of(v.get_uri() or url)))
+        keep.connect("clicked", lambda *_: self.keep_peek())
+        close.connect("clicked", lambda *_: self.close_peek())
+        w, h = self.over.get_width(), self.over.get_height()
+        card.set_size_request(max(420, int(w * 0.78)), max(320, int(h * 0.82)))
+        self.over.add_overlay(scrim)
+        self.over.add_overlay(card)
+        self.peek_parts = {"view": view, "card": card, "scrim": scrim, "url": url, "space": space}
+        view.load_uri(url)
+        self._peek_anim(self.peek_parts, 0, 1)
+        view.grab_focus()
+
+    def _peek_anim(self, p, a, b, then=None):
+        def step(v):
+            p["scrim"].set_opacity(v)
+            p["card"].set_opacity(v)
+            p["card"].set_margin_top(int(36 * (1 - v)))
+        if not motion_on():
+            step(b)
+            if then:
+                then()
+            return
+        anim = Adw.TimedAnimation.new(p["card"], a, b, 260 if b > a else 180, Adw.CallbackAnimationTarget.new(step))
+        anim.set_easing(Adw.Easing.EASE_OUT_CUBIC if b > a else Adw.Easing.EASE_IN_CUBIC)
+        if then:
+            anim.connect("done", lambda *_: then())
+        p["anim"] = anim
+        anim.play()
+
+    def close_peek(self, now=False):
+        p = getattr(self, "peek_parts", None)
+        if not p:
+            return
+        self.peek_parts = None
+
+        def gone():
+            p["view"].stop_loading()
+            p["view"].try_close()
+            for w in (p["card"], p["scrim"]):
+                if w.get_parent() is self.over:
+                    self.over.remove_overlay(w)
+        if now:
+            gone()
+        else:
+            self._peek_anim(p, 1, 0, then=gone)
+
+    def keep_peek(self):
+        p = getattr(self, "peek_parts", None)
+        if not p:
+            return
+        url = p["view"].get_uri() or p["url"]
+        self.close_peek()
+        self.add_tab(p["space"], url=url, after=self.cur)
+
+    # ---------------------------------------------------------------- memory: sleeping tabs + meter
+    def sleep_check(self):
+        mins = self.app.conf["sleep_minutes"]
+        if mins and mins > 0:
+            cutoff = time.monotonic() - mins * 60
+            n = sum(1 for sp in self.app.spaces for t in sp.tabs if t.last_seen < cutoff and t.sleep())
+            if n:
+                self.update_ram()
+        return GLib.SOURCE_CONTINUE
+
+    def sleep_now(self):
+        before = self.ram_bytes()
+        n = sum(1 for sp in self.app.spaces for t in sp.tabs if t.sleep())
+        if not n:
+            self.toast("No background tabs to put to sleep")
+            return
+
+        def report():
+            freed = max(0, before - self.ram_bytes())
+            self.toast(f"💤 {n} tab{'s' if n != 1 else ''} asleep" + (f", {human_bytes(freed)} freed" if freed else ""))
+            self.update_ram()
+            return GLib.SOURCE_REMOVE
+        GLib.timeout_add(1200, report)
+
+    @staticmethod
+    def ram_bytes():
+        return process_tree_rss(os.getpid())
+
+    def update_ram(self):
+        if not self.get_mapped():
+            return GLib.SOURCE_CONTINUE
+        used = self.ram_bytes()
+        asleep = sum(1 for sp in self.app.spaces for t in sp.tabs if t.asleep)
+        self.ram_lbl.set_text(human_bytes(used))
+        for c in ("ram-warn", "ram-high"):
+            self.ram_btn.remove_css_class(c)
+        if used > 3 * 2**30:
+            self.ram_btn.add_css_class("ram-high")
+        elif used > 1.5 * 2**30:
+            self.ram_btn.add_css_class("ram-warn")
+        self.ram_btn.set_tooltip_text(f"Kuro Browser is using {human_bytes(used)} of memory"
+                                      + (f" · {asleep} tab{'s' if asleep != 1 else ''} asleep" if asleep else "")
+                                      + "\nClick: put background tabs to sleep now")
+        return GLib.SOURCE_CONTINUE
+
+    # ---------------------------------------------------------------- previews
+    def preview_later(self, row):
+        self.preview_cancel(None)
+        self._prev_row = row
+        self._prev_id = GLib.timeout_add(450, self._preview_show)
+
+    def preview_cancel(self, row):
+        if row is not None and row is not getattr(self, "_prev_row", None):
+            return
+        if getattr(self, "_prev_id", 0):
+            GLib.source_remove(self._prev_id)
+        self._prev_id = 0
+        pop = getattr(self, "_prev_pop", None)
+        if pop is not None:
+            pop.popdown()
+        self._prev_row = None
+
+    def _preview_show(self):
+        self._prev_id = 0
+        row = self._prev_row
+        if row is None or not row.get_mapped():
+            return GLib.SOURCE_REMOVE
+        t = row.tab
+        if t is self.cur and not t.asleep:
+            t.capture_thumb()
+        pop = getattr(self, "_prev_pop", None)
+        if pop is None:
+            pop = self._prev_pop = Gtk.Popover(autohide=False, can_focus=False, position=Gtk.PositionType.RIGHT,
+                                               css_classes=["tab-preview"])
+        if pop.get_parent() is not None:
+            pop.unparent()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, width_request=300)
+        if t.thumb is not None:
+            pic = Gtk.Picture(paintable=t.thumb, can_shrink=True, content_fit=Gtk.ContentFit.COVER,
+                              height_request=170, css_classes=["preview-pic"])
+            box.append(pic)
+        box.append(Gtk.Label(label=t.title(), xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=36,
+                             css_classes=["heading"]))
+        sub = host_of(t.uri()) or t.uri()
+        if t.asleep:
+            sub += "  ·  💤 asleep"
+        box.append(Gtk.Label(label=sub, xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=40,
+                             css_classes=["dim-label", "caption"]))
+        pop.set_child(box)
+        pop.set_parent(row)
+        pop.popup()
+        return GLib.SOURCE_REMOVE
 
     def new_tab(self, url=NEWTAB, space=None):
         tab = self.add_tab(space or self.space, url=url)
@@ -1611,6 +2408,7 @@ class BrowserWindow(Adw.ApplicationWindow):
         sp.tabs.remove(tab)
         if tab.row.get_parent():
             tab.row.get_parent().remove(tab.row)
+        self.preview_cancel(None)
         if self.right is tab:
             self.split_btn.set_active(False)
         if sp.current is tab:
@@ -1623,7 +2421,8 @@ class BrowserWindow(Adw.ApplicationWindow):
                 self.show_tabs()
                 self.new_tab()
         tab.destroy()
-        self.pinned_label.set_visible(any(t.pinned for t in self.space.tabs))
+        if sp is self.space:
+            self.rebuild_rows()
         self.app.save_session()
 
     def reopen(self):
@@ -1634,6 +2433,15 @@ class BrowserWindow(Adw.ApplicationWindow):
     def select(self, tab):
         if tab.space is not self.space:
             self.space_btns[tab.space.id].set_active(True)
+        for t in self.panes:
+            if t is not tab:
+                t.last_seen = time.monotonic()
+                t.capture_thumb()
+        if tab.folder and tab.row.get_parent() is None:     # inside a shut folder: open it
+            f = next((f for f in tab.space.folders if f["id"] == tab.folder), None)
+            if f:
+                f["open"] = True
+                self.rebuild_rows()
         if tab is self.right:
             self.cur = tab
         else:
@@ -1669,8 +2477,13 @@ class BrowserWindow(Adw.ApplicationWindow):
             t.row.update()
 
     def _row_selected(self, _lb, row):
-        if row is not None and row.tab is not self.cur:
+        if isinstance(row, TabRow) and row.tab is not self.cur:
             self.select(row.tab)
+
+    @property
+    def panes(self):
+        """The tabs on screen, left first."""
+        return [t for t in (self.left, self.right) if t is not None]
 
     def on_view_focus(self, tab):
         if tab in (self.left, self.right) and tab is not self.cur:
@@ -1697,12 +2510,8 @@ class BrowserWindow(Adw.ApplicationWindow):
             return
         self.split_btn.set_active(False)
         self.space = space
-        for lb in (self.pinned_list, self.tab_list):
-            while (r := lb.get_row_at_index(0)) is not None:
-                lb.remove(r)
-        for t in space.tabs:
-            self._insert_row(t)
-        self.pinned_label.set_visible(any(t.pinned for t in space.tabs))
+        self.left = self.cur = None
+        self.rebuild_rows()
         self.space_title.set_text(f"{space.icon}  {space.name.upper()}")
         if space.private:
             self.add_css_class("private")
@@ -1724,13 +2533,11 @@ class BrowserWindow(Adw.ApplicationWindow):
 
     def toggle_pin(self, tab):
         tab.pinned = not tab.pinned
-        if tab.row.get_parent():
-            tab.row.get_parent().remove(tab.row)
         sp = tab.space
         sp.tabs.remove(tab)
         sp.tabs.insert(len([t for t in sp.tabs if t.pinned]) if tab.pinned else len(sp.tabs), tab)
         if sp is self.space:
-            self._insert_row(tab)
+            self.rebuild_rows()
         self.show_tabs()
         self.app.save_session()
 
@@ -1745,27 +2552,17 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.toast(f"Moved to {space.icon} {space.name} (signed-in state stays behind: Spaces are separate)")
 
     def tab_menu(self, tab, row, x, y):
-        pop = Gtk.Popover(has_arrow=False)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         items = [("Unpin" if tab.pinned else "Pin", lambda: self.toggle_pin(tab)),
+                 ("Folder", self.folder_items(tab)),
                  ("Open in split", lambda: self.open_in_split(tab)),
                  ("Duplicate", lambda: self.add_tab(tab.space, url=tab.uri(), after=tab)),
                  ("Picture-in-picture", lambda: self.pip(tab))]
+        if tab.can_sleep():
+            items.append(("Put to sleep now 💤", lambda: tab.sleep() and self.update_ram()))
         items += [(f"Move to {s.icon} {s.name}", lambda s=s: self.move_to_space(tab, s))
                   for s in self.app.spaces if s is not tab.space]
-        items.append(("Close", lambda: self.close_tab(tab)))
-        for label, cb in items:
-            b = Gtk.Button(label=label, css_classes=["flat"])
-            b.get_child().set_xalign(0)
-            b.connect("clicked", lambda _b, cb=cb: (pop.popdown(), cb()))
-            box.append(b)
-        pop.set_child(box)
-        pop.set_parent(row)
-        rect = Gdk.Rectangle()
-        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
-        pop.set_pointing_to(rect)
-        pop.connect("closed", lambda p: GLib.idle_add(p.unparent))
-        pop.popup()
+        items += [None, ("Close", lambda: self.close_tab(tab))]
+        self.popover_menu(row, x, y, items)
 
     # ---------------------------------------------------------------- split & pip
     def set_split(self, on):
@@ -2394,9 +3191,16 @@ class KuroBrowser(Adw.Application):
             sp = by_id.get(sd.get("id"))
             if not sp or sp.private:
                 continue
+            for fd in sd.get("folders", []):
+                if isinstance(fd, dict) and isinstance(fd.get("id"), str):
+                    sp.folders.append({"id": fd["id"], "name": str(fd.get("name", "Folder"))[:40],
+                                       "color": fd.get("color") if re.match(r"^#[0-9a-fA-F]{6}$",
+                                                                            str(fd.get("color", ""))) else
+                                       FOLDER_COLOURS[0], "open": bool(fd.get("open", True))})
             for td in sd.get("tabs", []):
                 if td.get("url"):
                     t = Tab(self.win, sp, url=td["url"], title=td.get("title"), pinned=bool(td.get("pinned")))
+                    t.folder = td.get("folder") if isinstance(td.get("folder"), str) else None
                     sp.tabs.append(t)
             sp.tabs.sort(key=lambda t: not t.pinned)
             a = sd.get("active", 0)
@@ -2424,10 +3228,12 @@ class KuroBrowser(Adw.Application):
         for sp in self.spaces:
             if sp.private:
                 continue
-            tabs = [{"url": t.uri(), "title": t.title(), "pinned": t.pinned} for t in sp.tabs
-                    if t.uri() and not t.uri().startswith("kuro://blocked")]   # uri() is the parked url if any
-            active = sp.tabs.index(sp.current) if sp.current in sp.tabs else 0
-            out["spaces"].append({"id": sp.id, "tabs": tabs, "active": active})
+            kept = [t for t in sp.tabs if t.uri() and not t.uri().startswith("kuro://blocked")]
+            tabs = [{"url": t.uri(), "title": t.title(), "pinned": t.pinned, **({"folder": t.folder} if t.folder
+                                                                                   else {})}
+                    for t in kept]                                      # uri() is the parked url if any
+            active = kept.index(sp.current) if sp.current in kept else 0
+            out["spaces"].append({"id": sp.id, "tabs": tabs, "active": active, "folders": sp.folders})
         try:
             write_json(self.session_path(), out)
         except OSError as e:

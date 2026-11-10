@@ -7,6 +7,10 @@
   bapirlo-tidy --dry-run  show what it would do, change nothing
   bapirlo-tidy --dupes    only bin duplicates, now (add --dry-run to just list them)
   bapirlo-tidy --undo     put back everything the last run moved or renamed
+  bapirlo-tidy --file PATH [--module CS2601]
+                          file one finished download now (no settle wait); prints {"to": …} as JSON.
+                          --module is a hint for documents that don't say their module (Kuro Browser
+                          passes the module of the tab's folder)
 
 Loose files in ~/Downloads go into Documents, Images, Videos, Installers, Archives
 (~/Downloads/iPhone is where LocalSend puts what your iPhone sends — left alone).
@@ -336,6 +340,31 @@ def sort_loose(dry: bool, now: float, quiet: bool = False) -> tuple:
     return moved, waiting
 
 
+def sort_file(p: Path, hint: str = "") -> dict:
+    """File one finished download straight away (Kuro Browser calls this when a download completes)."""
+    p = Path(os.path.abspath(p))
+    if p.parent not in (DL, DL / "Documents") or not p.is_file() or p.is_symlink() or p.name.startswith("."):
+        return {"ok": False, "why": "not a loose file in Downloads"}
+    k = kind(p)
+    if not k or still_downloading(p):
+        return {"ok": False, "why": "unknown type or still downloading"}
+    if k == "Documents":
+        mods = lectern_modules()
+        text = read_text(p)
+        folder = classify(p.name, p.suffix.lower(), text, mods)
+        code = re.fullmatch(r"(?i)CS\s?(\d{4})", hint.strip())
+        if code and folder in ("Other", "Lessons/General"):
+            folder = f"Lessons/{module_folder('CS' + code.group(1), mods)}"
+        rel, name = Path("Documents") / folder, nicer_name(p, text, folder)
+    else:
+        rel, name = Path(k), p.name
+    dest = free_name(DL / rel / name)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    p.rename(dest)
+    log_move(p, dest)
+    return {"ok": True, "to": str(dest), "folder": str(rel)}
+
+
 def notify(title: str, body: str):
     subprocess.run(["notify-send", "-a", "Downloads", "-i", "folder-download-symbolic", title, body], check=False)
 
@@ -402,6 +431,11 @@ def main():
         return
     if "--watch" in sys.argv:
         watch()
+        return
+    if "--file" in sys.argv:
+        i = sys.argv.index("--file")
+        hint = sys.argv[sys.argv.index("--module") + 1] if "--module" in sys.argv[:-1] else ""
+        print(json.dumps(sort_file(Path(sys.argv[i + 1]), hint) if i + 1 < len(sys.argv) else {"ok": False}))
         return
     if "--dupes" in sys.argv:
         if DL.is_dir():

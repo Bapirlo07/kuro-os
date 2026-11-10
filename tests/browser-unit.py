@@ -84,6 +84,23 @@ eq((kb.vivid(1, 1, 1), kb.vivid(0.02, 0.02, 0.03), kb.vivid(0.1, 0.4, 0.9)), (Fa
 for k in ("bar_wallpaper", "bar_tint", "bar_autohide"):
     eq(kb.DEFAULTS[k], True, f"default {k}")
 
+# round 2, batch 1
+eq(kb.fuzzy_score("gh", "GitHub") > kb.fuzzy_score("gh", "Lightning"), True, "fuzzy: word start wins")
+eq(kb.fuzzy_score("split", "Split view on / off") > 3, True, "fuzzy: whole word")
+eq(kb.fuzzy_score("xyz", "GitHub"), 0.0, "fuzzy: no match")
+eq(kb.fuzzy_score("", "anything"), 1.0, "fuzzy: empty query")
+eq((kb.human_bytes(512), kb.human_bytes(1536 * 2**20), kb.human_bytes(250 * 2**20)), ("512 B", "1.5 GB", "250 MB"),
+   "human bytes")
+fake = tempfile.mkdtemp()
+for pid, ppid, pages in ((10, 1, 100), (11, 10, 50), (12, 11, 25), (13, 1, 999)):
+    os.makedirs(f"{fake}/{pid}")
+    open(f"{fake}/{pid}/stat", "w").write(f"{pid} (web (x) proc) S {ppid} 0 0")
+    open(f"{fake}/{pid}/statm", "w").write(f"0 {pages} 0")
+eq(kb.process_tree_rss(10, fake), 175 * os.sysconf("SC_PAGE_SIZE"), "memory of a process tree")
+open(f"{fake}/11/smaps_rollup", "w").write("Rss: 900 kB\nPss: 7 kB\n")
+eq(kb.process_tree_rss(10, fake), 125 * os.sysconf("SC_PAGE_SIZE") + 7 * 1024, "shared memory counted once (Pss)")
+eq(kb.DEFAULTS["sleep_minutes"], 20, "tabs sleep after 20 minutes")
+
 from gi.repository import GLib, WebKit  # noqa: E402
 
 loop = GLib.MainLoop()

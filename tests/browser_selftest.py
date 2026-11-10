@@ -180,6 +180,93 @@ def run(App, out):
             {"code": "CS2601", "type": "lab", "color": "#7c9cff", "time": "09:00–23:59", "location": "Lab 4",
              "start": time.time() - 600, "end": time.time() + 3600}],
             "deadlines": [{"code": "CS2701", "title": "Report", "days": 3}]}
+        # ---- round 2, batch 1: palette, sleeping tabs + RAM, peek, previews, folders
+        win.palette()
+        yield 600
+        win.pal_entry.set_text("kuro long")
+        yield 500
+        first = win.pal_list.get_row_at_index(0)
+        kinds = [r[1] for r in win.palette_items("kuro long")]
+        check("palette finds the tab", first is not None and kinds and kinds[0] == "Tab", kinds[:4])
+        shot(win, os.path.join(out, "8-palette.png"))
+        win.select(tab)
+        yield 300
+        win.pal_entry.set_text("kuro long")
+        yield 300
+        win._pal_run(win.pal_list.get_row_at_index(0))
+        yield 800
+        check("palette switches to it", win.cur is t2 and win.pal is None, win.cur.title())
+        check("palette offers actions", any(r[2] == "Split view on / off" for r in win.palette_items("split")))
+
+        js(t2.view, "history.pushState({}, '', '#two'); location.href", [])
+        yield 400
+        win.select(tab)
+        yield 500
+        t2.last_seen -= 3600
+        win.sleep_check()
+        yield 1500
+        check("background tab falls asleep", t2.asleep and t2.row.has_css_class("asleep"), t2.uri())
+        check("asleep tab keeps its address", t2.uri().startswith(base + "/long.html"), t2.uri())
+        win.update_ram()
+        check("memory meter shows", win.ram_lbl.get_text().endswith(("MB", "GB")), win.ram_lbl.get_text())
+        win.select(t2)
+        yield 3000
+        check("tab wakes where it was", not t2.asleep and (t2.view.get_uri() or "").startswith(base + "/long.html")
+              and t2.view.get_title() == "Kuro Long", t2.view.get_uri())
+        check("waking keeps back history", t2.view.can_go_back(), t2.view.get_back_forward_list().get_length())
+
+        win.peek(base + "/page.html", win.space)
+        yield 2500
+        pp = win.peek_parts
+        check("peek opens a card over the page", pp is not None and pp["card"].get_parent() is win.over
+              and pp["view"].get_title() == "Kuro Test", pp and pp["view"].get_title())
+        shot(win, os.path.join(out, "9-peek.png"))
+        n = len(win.space.tabs)
+        win.keep_peek()
+        yield 1500
+        check("peek → keep as tab", win.peek_parts is None and len(win.space.tabs) == n + 1, len(win.space.tabs))
+        kept = win.cur
+        win.peek(base + "/page.html", win.space)
+        yield 600
+        win.close_peek()
+        yield 600
+        check("peek closes cleanly", win.peek_parts is None and not any(
+            c.has_css_class("peek-card") for c in list(win.over)))
+
+        f = win.new_folder(win.space, "CS2601", tabs=[kept, tab])
+        yield 300
+        rows = [win.tab_list.get_row_at_index(i) for i in range(30)]
+        rows = [r for r in rows if r is not None]
+        check("folder holds its tabs", type(rows[0]).__name__ == "FolderRow" and rows[0].count.get_text() == "2",
+              [type(r).__name__ for r in rows])
+        f["open"] = False
+        win.select(t2)
+        win.rebuild_rows()
+        yield 300
+        shown = [r for r in (win.tab_list.get_row_at_index(i) for i in range(30)) if r is not None]
+        check("shut folder hides its tabs", kept.row not in shown and tab.row not in shown, len(shown))
+        win._row_activated(win.tab_list, shown[0])
+        yield 300
+        win.drop_tab(f"kuro-tab:{id(t2)}", folder=f["id"])
+        yield 300
+        check("dropping a tab on a folder files it", t2.folder == f["id"])
+        win.drop_tab(f"kuro-tab:{id(t2)}", before=kept)
+        check("dropping on a tab moves it next to it", win.space.tabs.index(t2) + 1 == win.space.tabs.index(kept))
+        app.save_session(now=True)
+        with open(app.session_path()) as fh:
+            sd = json.load(fh)["spaces"][0]
+        check("folders saved with the tabs", sd["folders"][0]["name"] == "CS2601"
+              and sum(1 for t in sd["tabs"] if t.get("folder") == f["id"]) == 3, sd["folders"])
+        win.select(t2)
+        yield 900
+        win.preview_later(tab.row)
+        yield 1200
+        pop = getattr(win, "_prev_pop", None)
+        check("tab preview pops up with a picture", pop is not None and pop.get_visible() and tab.thumb is not None)
+        shot(win, os.path.join(out, "10-folders.png"))
+        win.preview_cancel(None)
+        yield 200
+
         names = [a.get_display_name() for a in win.hub_apps()]
         check("hub lists Kuro apps, Lectern first", names[:2] == ["Lectern", "Kuro Test App"], names)
         win.hub_btn.popup()
