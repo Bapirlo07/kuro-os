@@ -153,6 +153,47 @@ def run(App, out):
             yield 5000
             check("HTTPS first", (tab.view.get_uri() or "").startswith("https://example.com"), tab.view.get_uri())
 
+        dl_dir = app.downloads_dir()
+        outside = os.path.join(os.path.dirname(dl_dir), "outside-target")
+        os.symlink(outside, os.path.join(dl_dir, "page.html"))          # dangling symlink with the same name
+        tab.view.download_uri(base + "/page.html")
+        yield 3000
+        saved = os.path.join(dl_dir, "page (1).html")
+        check("download skips a planted symlink", not os.path.lexists(outside) and os.path.isfile(saved)
+              and os.path.getsize(saved) > 0, sorted(os.listdir(dl_dir)))
+
+        geo = "navigator.geolocation.getCurrentPosition(()=>{}, ()=>{})"
+
+        def ask(t):
+            t.view.evaluate_javascript(geo, -1, None, None, None, None)
+
+        ask(tab)                                                          # Personal: answer Allow for real
+        yield 2000
+        dlg = win.get_visible_dialog()
+        check("Personal asks for location", dlg is not None, dlg and dlg.get_heading())
+        if dlg:
+            dlg.emit("response", "allow")
+            dlg.force_close()
+        yield 500
+        ask(tab)
+        yield 1500
+        check("Personal remembers the answer", win.get_visible_dialog() is None)
+        win.space_btns["private"].set_active(True)
+        yield 1000
+        ptab = win.cur
+        ptab.load(base + "/page.html")
+        yield 2500
+        ask(ptab)
+        yield 2000
+        dlg = win.get_visible_dialog()
+        check("Private still asks for a permission given in Personal",
+              dlg is not None and "location" in (dlg.get_heading() or ""), dlg and dlg.get_heading())
+        if dlg:
+            dlg.force_close()
+        yield 500
+        win.space_btns["personal"].set_active(True)
+        yield 1000
+
         study = next(s for s in app.spaces if s.id == "study")
         win.space_btns["study"].set_active(True)
         yield 1500
