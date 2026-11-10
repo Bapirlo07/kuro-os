@@ -47,7 +47,8 @@ gi.require_version("JavaScriptCore", "6.0")
 gi.require_version("Gsk", "4.0")
 gi.require_version("Graphene", "1.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Graphene, Gsk, Gtk, Pango, WebKit  # noqa: E402
+gi.require_version("Gst", "1.0")
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Graphene, Gsk, Gst, Gtk, Pango, WebKit  # noqa: E402
 
 APP_ID = "os.bapirlo.Browser"
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -77,6 +78,9 @@ DEFAULTS = {
     "bar_tint": True,            # top bar: tinted with each site's colour
     "bar_autohide": True,        # top bar: slides away while you scroll down a page
     "sleep_minutes": 20,         # background tabs fall asleep after this long unseen (0 = never)
+    "sort_downloads": True,      # file finished downloads with bapirlo-tidy (Lessons/<module>, …) straight away
+    "last_module": "",           # last Lectern module a flashcard went to
+    "reader": {},                # reader mode: size, font, theme
 }
 
 # --------------------------------------------------------------------------------------------- pure helpers
@@ -663,6 +667,7 @@ class Tab:
         v.connect("load-failed-with-tls-errors", lambda _v, uri, _c, _e: self._failed(_v, None, uri, None))
         v.connect("permission-request", win.on_permission)
         v.connect("web-process-terminated", self._terminated)
+        v.connect("context-menu", lambda view, menu, hit: win.on_context_menu(self, view, menu, hit))
         focus = Gtk.EventControllerFocus()
         focus.connect("enter", lambda *_: win.on_view_focus(self))
         v.add_controller(focus)
@@ -1371,6 +1376,260 @@ class InkSlash(Gtk.Widget):
         s.restore()
 
 
+# --------------------------------------------------------------------------------------------- reader + voice
+# Runs in Kuro's own script world: finds the article (the block with the most paragraph text) and returns it as a
+# list of plain blocks. Only these tags and only href/src/alt survive; nothing from the page runs in the reader.
+READER_JS = r"""(() => {
+  const OK = new Set(['P','H1','H2','H3','H4','H5','H6','UL','OL','LI','BLOCKQUOTE','PRE','CODE','EM','STRONG',
+    'B','I','A','IMG','FIGURE','FIGCAPTION','TABLE','THEAD','TBODY','TR','TD','TH','BR','HR','SUP','SUB','SPAN']);
+  const DROP = 'script,style,noscript,iframe,form,button,input,select,textarea,nav,aside,footer,header,svg,canvas,' +
+    '[aria-hidden=true],[hidden],.ad,.ads,.advert,.share,.social,.comments,.related,.newsletter';
+  const score = new Map();
+  for (const p of document.querySelectorAll('p, pre, li, blockquote')) {
+    const n = (p.innerText || '').trim().length;
+    if (n < 40) continue;
+    let el = p.parentElement, w = 1;
+    for (let d = 0; el && d < 3; d++, el = el.parentElement, w /= 2) score.set(el, (score.get(el) || 0) + n * w);
+  }
+  let best = document.querySelector('article') || document.body, top = 0;
+  for (const [el, s] of score) if (s > top) { top = s; best = el; }
+  const root = best.cloneNode(true);
+  root.querySelectorAll(DROP).forEach(e => e.remove());
+  const clean = el => {
+    for (const c of [...el.children]) {
+      if (!OK.has(c.tagName)) { if (['DIV','SECTION','ARTICLE','MAIN'].includes(c.tagName)) { clean(c);
+          c.replaceWith(...c.childNodes); } else if ((c.innerText || '').trim()) { clean(c); c.replaceWith(...c.childNodes); }
+        else c.remove(); continue; }
+      for (const a of [...c.attributes]) if (!['href','src','alt'].includes(a.name)) c.removeAttribute(a.name);
+      if (c.tagName === 'A') { if (/^https?:/.test(c.href)) c.setAttribute('href', c.href); else c.removeAttribute('href'); }
+      if (c.tagName === 'IMG') { const s = c.currentSrc || c.src; if (/^https?:/.test(s)) c.setAttribute('src', s);
+        else c.remove(); }
+      clean(c);
+    }
+  };
+  clean(root);
+  const blocks = [];
+  const BLOCK = new Set(['P','H1','H2','H3','H4','H5','H6','UL','OL','BLOCKQUOTE','PRE','FIGURE','TABLE','HR']);
+  for (const n of [...root.childNodes]) {
+    if (n.nodeType === 3) { const t = n.textContent.trim(); if (t.length > 1) blocks.push({t:'P', h:'', x:t}); continue; }
+    if (n.nodeType !== 1) continue;
+    const tag = BLOCK.has(n.tagName) ? n.tagName : 'P';
+    const x = (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!x && n.tagName !== 'FIGURE' && n.tagName !== 'HR' && !n.querySelector?.('img')) continue;
+    blocks.push({t: tag, h: n.innerHTML, x});
+  }
+  const meta = n => document.querySelector(`meta[property="${n}"],meta[name="${n}"]`)?.content || '';
+  return JSON.stringify({title: meta('og:title') || document.title, site: meta('og:site_name') || location.hostname,
+    byline: meta('author'), url: location.href, blocks: blocks.slice(0, 600)});
+})()"""
+
+READER_CSS = """
+:root { --fs: 19px; --bg:#FBF7F4; --fg:#1D1418; --mut:#7A6670; --acc:#E11D2E; --line:rgba(225,29,46,.18); }
+:root[data-theme=sepia] { --bg:#F4ECD8; --fg:#3B2F25; --mut:#7C6A55; }
+:root[data-theme=dark] { --bg:#100C0F; --fg:#EFE6EA; --mut:#9A8590; --line:rgba(225,29,46,.3); }
+html { background: var(--bg); }
+body { margin: 0 auto; max-width: 720px; padding: 56px 28px 120px; color: var(--fg); background: var(--bg);
+       font: var(--fs)/1.7 "Source Serif 4", "Noto Serif", Georgia, serif; }
+:root[data-font=sans] body { font-family: Inter, "Adwaita Sans", system-ui, sans-serif; }
+.site { font: 800 12px/1 Inter, system-ui, sans-serif; letter-spacing: 2px; text-transform: uppercase;
+        color: var(--acc); }
+h1.title { font: 800 2.1em/1.15 Inter, "Adwaita Sans", system-ui, sans-serif; margin: 10px 0 6px; }
+.by { color: var(--mut); font: 14px Inter, system-ui, sans-serif; margin-bottom: 30px; }
+img { max-width: 100%; height: auto; border-radius: 12px; }
+a { color: var(--acc); }
+pre, code { font: .82em "JetBrains Mono", monospace; }
+pre { background: rgba(127,127,127,.12); padding: 14px; border-radius: 12px; overflow-x: auto; }
+blockquote { border-left: 3px solid var(--acc); margin-left: 0; padding-left: 18px; color: var(--mut); }
+[data-k] { transition: background-color .3s ease, box-shadow .3s ease; border-radius: 8px; }
+[data-k].reading { background: rgba(225,29,46,.13); box-shadow: 0 0 0 6px rgba(225,29,46,.13); }
+"""
+VOICE = "en_GB-alba-medium"
+VOICE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alba/medium/" + VOICE
+
+
+def reader_html(art, theme="light", font="serif", size=19):
+    """The reader page for an article from READER_JS (blocks already reduced to safe tags)."""
+    tags = {"P": "p", "H1": "h2", "H2": "h2", "H3": "h3", "H4": "h4", "H5": "h5", "H6": "h6", "UL": "ul", "OL": "ol",
+            "BLOCKQUOTE": "blockquote", "PRE": "pre", "FIGURE": "figure", "TABLE": "table", "HR": "hr"}
+    body = []
+    for i, b in enumerate(art.get("blocks") or []):
+        tag = tags.get(str(b.get("t")), "p")
+        inner = b.get("h") or html.escape(b.get("x") or "")
+        inner = re.sub(r"(?is)<\s*/?\s*(script|style|iframe|object|embed)[^>]*>", "", inner)
+        inner = re.sub(r"(?i)\son\w+\s*=", " data-x=", inner)
+        body.append("<hr>" if tag == "hr" else f"<{tag} data-k='{i}'>{inner}</{tag}>")
+    title = html.escape(art.get("title") or "")
+    site = html.escape(art.get("site") or "")
+    by = html.escape(art.get("byline") or "")
+    words = sum(len((b.get("x") or "").split()) for b in art.get("blocks") or [])
+    mins = max(1, round(words / 230))
+    csp = "default-src 'none'; img-src https: http: data:; style-src 'unsafe-inline'; font-src data:"
+    return (f"<!doctype html><html data-theme='{theme}' data-font='{font}' style='--fs:{int(size)}px'><head>"
+            f"<meta charset=utf-8><meta http-equiv='Content-Security-Policy' content=\"{csp}\">"
+            f"<title>{title}</title><style>{READER_CSS}</style></head><body><div class=site>{site}</div>"
+            f"<h1 class=title>{title}</h1><div class=by>{by + ' · ' if by else ''}{mins} min read</div>"
+            f"{''.join(body)}</body></html>")
+
+
+def speech_chunks(blocks):
+    """[(block index, text)] to read aloud: headings and paragraphs, long ones cut at sentence ends."""
+    out = []
+    for i, b in enumerate(blocks or []):
+        if b.get("t") in ("PRE", "TABLE", "FIGURE", "HR"):
+            continue
+        text = re.sub(r"\s+", " ", b.get("x") or "").strip()
+        while text:
+            if len(text) <= 400:
+                out.append((i, text))
+                break
+            cut = max(text.rfind(". ", 0, 400), text.rfind("? ", 0, 400), text.rfind("! ", 0, 400))
+            cut = cut + 1 if cut > 80 else 400
+            out.append((i, text[:cut].strip()))
+            text = text[cut:].strip()
+    return out
+
+
+class Speaker:
+    """Reads text aloud with Piper (offline neural voice): makes the next chunk while the current one plays."""
+
+    def __init__(self, win):
+        self.win = win
+        self.chunks, self.i = [], 0
+        self.playing = False
+        self.on_chunk = None          # callback(block index or None)
+        self.files = {}
+        self.making = set()
+        self.player = None
+        self.tmp = os.path.join(CACHE_DIR, "voice")
+
+    @staticmethod
+    def piper():
+        return os.environ.get("KURO_PIPER") or GLib.find_program_in_path("piper") or \
+            GLib.find_program_in_path("piper-tts")
+
+    @staticmethod
+    def voice():
+        d = os.path.join(DATA_DIR, "voices")
+        onnx = os.path.join(d, VOICE + ".onnx")
+        return onnx if os.path.exists(onnx) and os.path.exists(onnx + ".json") else None
+
+    def start(self, chunks, at=0):
+        self.stop()
+        self.chunks, self.i, self.playing = chunks, at, True
+        os.makedirs(self.tmp, exist_ok=True)
+        self._make(self.i)
+        self._make(self.i + 1)
+
+    def stop(self):
+        self.playing = False
+        if self.player is not None:
+            self.player.set_state(Gst.State.NULL)
+        for f in self.files.values():
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        self.files.clear()
+        if self.on_chunk:
+            self.on_chunk(None)
+
+    def toggle(self):
+        if self.player is None:
+            return
+        _r, state, _p = self.player.get_state(0)
+        self.player.set_state(Gst.State.PAUSED if state == Gst.State.PLAYING else Gst.State.PLAYING)
+
+    def paused(self):
+        if self.player is None:
+            return False
+        return self.player.get_state(0)[1] == Gst.State.PAUSED
+
+    def _make(self, i):
+        if not self.playing or i >= len(self.chunks) or i in self.files or i in self.making:
+            return
+        self.making.add(i)
+        out = os.path.join(self.tmp, f"chunk-{os.getpid()}-{i}.wav")
+        try:
+            p = Gio.Subprocess.new([self.piper(), "--model", self.voice(), "--output_file", out],
+                                   Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE |
+                                   Gio.SubprocessFlags.STDERR_SILENCE)
+        except (GLib.Error, TypeError) as e:
+            self.making.discard(i)
+            self.win.toast(f"Read aloud failed: {getattr(e, 'message', e)}")
+            self.stop()
+            return
+
+        def done(proc, res):
+            self.making.discard(i)
+            try:
+                proc.communicate_utf8_finish(res)
+            except GLib.Error:
+                pass
+            if not self.playing:
+                return
+            if proc.get_successful() and os.path.exists(out):
+                self.files[i] = out
+                if i == self.i and not self._busy():
+                    self._play()
+            else:
+                self.win.toast("Piper couldn't read that part. Skipping it")
+                if i == self.i:
+                    self.i += 1
+                    self._make(self.i)
+                    self._make(self.i + 1)
+        p.communicate_utf8_async(self.chunks[i][1] + "\n", None, done)
+
+    def _busy(self):
+        return self.player is not None and self.player.get_state(0)[1] in (Gst.State.PLAYING, Gst.State.PAUSED)
+
+    def _play(self):
+        if not self.playing or self.i >= len(self.chunks):
+            self.stop()
+            return
+        f = self.files.get(self.i)
+        if f is None:
+            self._make(self.i)
+            return
+        if self.player is None:
+            if not Gst.is_initialized():
+                Gst.init(None)
+            self.player = Gst.ElementFactory.make("playbin", "kuro-voice")
+            sink = os.environ.get("KURO_BROWSER_AUDIO")
+            if sink:                                   # tests: a silent sink that still keeps real time
+                el = Gst.ElementFactory.make(sink, None)
+                if el.find_property("sync"):
+                    el.set_property("sync", True)
+                self.player.set_property("audio-sink", el)
+            bus = self.player.get_bus()
+            bus.add_signal_watch()
+            bus.connect("message::eos", lambda *_: self._next())
+            bus.connect("message::error", lambda *_: self._next())
+        self.player.set_state(Gst.State.NULL)
+        self.player.set_property("uri", GLib.filename_to_uri(f, None))
+        self.player.set_state(Gst.State.PLAYING)
+        if self.on_chunk:
+            self.on_chunk(self.chunks[self.i][0])
+        self._make(self.i + 1)
+
+    def _next(self):
+        f = self.files.pop(self.i, None)
+        if f:
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        self.i += 1
+        if self.player is not None:
+            self.player.set_state(Gst.State.NULL)
+        if self.i >= len(self.chunks):
+            self.stop()
+            return
+        if self.i in self.files:
+            self._play()
+        else:
+            self._make(self.i)
+
+
 # --------------------------------------------------------------------------------------------- window
 CSS = """
 window.kuro-browser .sidebar-pane { background-color: alpha(@window_bg_color, 0.82); }
@@ -1469,6 +1728,11 @@ row.pal-d7 { animation-delay: 140ms; }
 .peek-card { border-radius: 20px; background-color: @window_bg_color;
              box-shadow: 0 18px 60px alpha(black, .45), 0 0 0 1px alpha(#FF4655, .35); }
 .peek-head { padding: 6px 8px 6px 14px; }
+.reader-panel { background-color: @window_bg_color; }
+.reader-bar { padding: 4px 6px; border-bottom: 1px solid alpha(currentColor, .08); }
+button.reader-play { color: #FF4655; }
+textview.card-back { border-radius: 12px; }
+scrolledwindow.card-back-scroll { border-radius: 12px; border: 1px solid alpha(currentColor, .12); }
 """
 
 
@@ -1604,7 +1868,9 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.pip_btn = Gtk.Button(icon_name="view-paged-symbolic",
                                   tooltip_text="Picture-in-picture: pop the video out (Ctrl+Shift+P)")
         self.pip_btn.connect("clicked", lambda *_: self.pip())
-        for w in (self.shield_btn, self.split_btn, self.pip_btn, self.focus_count):
+        self.reader_btn = Gtk.Button(icon_name="x-office-document-symbolic", tooltip_text="Reader mode (F9)")
+        self.reader_btn.connect("clicked", lambda *_: self.reader())
+        for w in (self.shield_btn, self.split_btn, self.pip_btn, self.reader_btn, self.focus_count):
             head.pack_end(w)
         self.bar = BarBackdrop(self.look, head, tinted=True)
 
@@ -1645,6 +1911,8 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.look.load()
         self.peek_parts = None
         self.pal = None
+        self.reader_parts = None
+        self.speaker = Speaker(self)
         self._timers = [GLib.timeout_add_seconds(60, self.sleep_check), GLib.timeout_add_seconds(5, self.update_ram)]
         self.connect("map", lambda *_: self.update_ram())
 
@@ -1682,6 +1950,11 @@ class BrowserWindow(Adw.ApplicationWindow):
             "mute": (lambda: self.cur and self.cur.view.set_is_muted(not self.cur.view.get_is_muted()),
                      ["<Control>m"]),
             "sleep-now": (self.sleep_now, []),
+            "make-card": (self.make_card, ["<Control><Shift>c"]),
+            "reader": (self.reader, ["<Control><Alt>r", "F9"]),
+            "peek-link": (lambda: getattr(self, "_menu_link", None) and self.peek(self._menu_link, self.space), []),
+            "phone-link": (lambda: self.send_to_phone(getattr(self, "_menu_link", None)), []),
+            "send-to-phone": (lambda: self.cur and self.send_to_phone(self.cur.uri()), []),
         }
         sc = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         for name, (cb, keys) in acts.items():
@@ -1694,6 +1967,8 @@ class BrowserWindow(Adw.ApplicationWindow):
         for key, cb in (("Escape", self.close_peek), ("<Control>Return", self.keep_peek)):
             sc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(key), Gtk.CallbackAction.new(
                 lambda *_a, cb=cb: bool(self.peek_parts) and (cb() or True))))
+        sc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"), Gtk.CallbackAction.new(
+            lambda *_a: bool(self.reader_parts) and self.close_reader())))
         for i in range(1, 10):
             sc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(f"<Control>{i}"),
                                              Gtk.CallbackAction.new(lambda *_a, i=i: self.nth_tab(i) or True)))
@@ -2082,7 +2357,10 @@ class BrowserWindow(Adw.ApplicationWindow):
         ("Pin / unpin tab", "pin", "Ctrl+Shift+D", "view-pin-symbolic"),
         ("Find in page", "find", "Ctrl+F", "edit-find-symbolic"),
         ("Reload", "reload", "Ctrl+R", "view-refresh-symbolic"),
-        ("Mute / unmute tab", "mute", "", "audio-volume-muted-symbolic"),
+        ("Mute / unmute tab", "mute", "Ctrl+M", "audio-volume-muted-symbolic"),
+        ("Reader mode", "reader", "F9", "x-office-document-symbolic"),
+        ("Make a Lectern flashcard from the selection", "make-card", "Ctrl+Shift+C", "starred-symbolic"),
+        ("Send this tab to iPhone", "send-to-phone", "", "phone-symbolic"),
         ("Put background tabs to sleep", "sleep-now", "", "weather-clear-night-symbolic"),
         ("Show / hide sidebar", "sidebar", "Ctrl+Shift+B", "sidebar-show-symbolic"),
         ("Focus sites…", "focus-sites", "", "security-high-symbolic"),
@@ -2279,6 +2557,368 @@ class BrowserWindow(Adw.ApplicationWindow):
         url = p["view"].get_uri() or p["url"]
         self.close_peek()
         self.add_tab(p["space"], url=url, after=self.cur)
+
+    # ---------------------------------------------------------------- page right-click menu
+    def on_context_menu(self, tab, view, menu, hit):
+        self._menu_tab = tab
+        extra = []
+        if hit.context_is_selection():
+            extra.append(("make-card", "Make Lectern flashcard"))
+        if hit.context_is_link() and (hit.get_link_uri() or "").startswith(("http://", "https://")):
+            self._menu_link = hit.get_link_uri()
+            extra += [("peek-link", "Peek at link  (Shift+click)"), ("phone-link", "Send link to iPhone")]
+        if extra:
+            menu.append(WebKit.ContextMenuItem.new_separator())
+            for name, label in extra:
+                menu.append(WebKit.ContextMenuItem.new_from_gaction(self.lookup_action(name), label, None))
+        return False
+
+    # ---------------------------------------------------------------- Lectern flashcards
+    def make_card(self, tab=None):
+        tab = tab or getattr(self, "_menu_tab", None) or self.cur
+        if not tab:
+            return
+
+        def got(view, res):
+            try:
+                text = view.evaluate_javascript_finish(res).to_string() or ""
+            except GLib.Error:
+                text = ""
+            self.card_dialog(tab, text.strip())
+        tab.view.evaluate_javascript("String(window.getSelection())", -1, "kuro", None, None, got)
+
+    def guess_module(self, tab, mods):
+        codes = [c for c, _t, _col in mods]
+        f = next((f for f in tab.space.folders if f["id"] == tab.folder), None)
+        for text in ((f or {}).get("name", ""), tab.title(), tab.uri()):
+            m = re.search(r"(?i)CS\s?(\d{4})", text or "")
+            if m and ("CS" + m.group(1)) in codes:
+                return "CS" + m.group(1)
+        last = self.app.conf.get("last_module", "")
+        return last if last in codes else ""
+
+    def card_dialog(self, tab, text):
+        mods = self.lectern_modules()
+        dlg = Adw.Dialog(title="New flashcard", content_width=520, css_classes=["card-dialog"])
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_start=18, margin_end=18,
+                      margin_bottom=18)
+        names = ["No module"] + [f"{c}  {t}"[:48] for c, t, _col in mods]
+        module = Gtk.DropDown.new_from_strings(names)
+        guess = self.guess_module(tab, mods)
+        if guess:
+            module.set_selected(1 + [c for c, _t, _col in mods].index(guess))
+        front = Gtk.Entry(placeholder_text="Front: the question or the word", activates_default=True)
+        back = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, css_classes=["card-back"], top_margin=8, bottom_margin=8,
+                            left_margin=10, right_margin=10)
+        text = text[:2000]
+        if text and len(text) <= 80:
+            front.set_text(text)
+        else:
+            back.get_buffer().set_text(text)
+        src = Gtk.CheckButton(label=f"Add the page link ({host_of(tab.uri()) or 'this page'})", active=True)
+        lab = Gtk.Label(label="LECTERN FLASHCARD", xalign=0, css_classes=["hub-head"])
+        for w in (lab, module, front):
+            box.append(w)
+        box.append(Gtk.Label(label="Back", xalign=0, css_classes=["dim-label", "caption"]))
+        box.append(Gtk.ScrolledWindow(child=back, min_content_height=120, css_classes=["card-back-scroll"]))
+        box.append(src)
+        add = Gtk.Button(label="Add to Lectern", css_classes=["pill", "suggested-action"])
+        box.append(add)
+        tv.set_content(box)
+        dlg.set_child(tv)
+        dlg.set_default_widget(add)
+        self._card = {"front": front, "back": back, "add": add, "module": module}
+
+        def save(*_):
+            f = front.get_text().strip()
+            buf = back.get_buffer()
+            b = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False).strip()
+            if not f:
+                front.add_css_class("error")
+                front.grab_focus()
+                return
+            if src.get_active() and tab.uri().startswith(("http://", "https://")):
+                b = (b + "\n\n" if b else "") + f"Source: {tab.title()} — {tab.uri()}"
+            code = mods[module.get_selected() - 1][0] if module.get_selected() > 0 else ""
+            self.app.conf["last_module"] = code
+            self.app.save_config()
+            dlg.close()
+            self.add_card(code, f, b)
+        add.connect("clicked", save)
+        front.connect("activate", save)
+        dlg.present(self)
+        front.grab_focus()
+
+    def add_card(self, module, front, back):
+        tool = os.environ.get("KURO_STUDY") or os.path.join(ROOT, "bin", "kuro-study")
+        try:
+            p = Gio.Subprocess.new([tool, "add", module, front, back],
+                                   Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE)
+        except GLib.Error as e:
+            self.toast(f"Couldn't reach Lectern: {e.message}")
+            return
+
+        def done(proc, res):
+            try:
+                _ok, out, err = proc.communicate_utf8_finish(res)
+            except GLib.Error as e:
+                out, err = "", e.message
+            if proc.get_successful():
+                self.toast(f"🃏 Flashcard {(out or 'added to Lectern').strip()}" + (f" ({module})" if module else ""))
+            else:
+                self.toast(f"Flashcard not added: {(err or out or 'kuro-study failed').strip()[:120]}")
+        p.communicate_utf8_async(None, None, done)
+
+    # ---------------------------------------------------------------- reader mode + read aloud
+    def reader(self, tab=None):
+        if getattr(self, "reader_parts", None):
+            self.close_reader()
+            return
+        tab = tab or self.cur
+        if not tab or not tab.uri().startswith(("http://", "https://")):
+            self.toast("Reader mode works on web pages")
+            return
+
+        def got(view, res):
+            try:
+                art = json.loads(view.evaluate_javascript_finish(res).to_string())
+            except (GLib.Error, ValueError, TypeError):
+                art = None
+            if not art or sum(len((b.get("x") or "")) for b in art.get("blocks") or []) < 200:
+                self.toast("No article found on this page")
+                return
+            self.open_reader(tab, art)
+        tab.view.evaluate_javascript(READER_JS, -1, "kuro", None, None, got)
+
+    def open_reader(self, tab, art):
+        conf = self.app.conf
+        rs = WebKit.Settings(enable_javascript_markup=False, enable_developer_extras=False,
+                             enable_smooth_scrolling=True, auto_load_images=True)
+        view = WebKit.WebView(network_session=WebKit.NetworkSession.new_ephemeral(), settings=rs, vexpand=True)
+        view.connect("decide-policy", self._reader_policy)
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["reader-panel"])
+        bar = Gtk.Box(spacing=4, css_classes=["reader-bar"])
+        bar.append(Gtk.Label(label="READER", css_classes=["hub-head"], margin_start=10))
+        bar.append(Gtk.Box(hexpand=True))
+        play = Gtk.Button(icon_name="media-playback-start-symbolic", css_classes=["flat", "circular", "reader-play"],
+                          tooltip_text="Read it to me")
+        stop = Gtk.Button(icon_name="media-playback-stop-symbolic", css_classes=["flat", "circular"],
+                          tooltip_text="Stop reading", visible=False)
+        for icon, tip, cb in (("zoom-out-symbolic", "Smaller text", lambda *_: self._reader_size(-2)),
+                              ("zoom-in-symbolic", "Bigger text", lambda *_: self._reader_size(2)),
+                              ("font-x-generic-symbolic", "Serif / sans", lambda *_: self._reader_font()),
+                              ("weather-clear-night-symbolic", "Light / sepia / dark", lambda *_: self._reader_theme())):
+            b = Gtk.Button(icon_name=icon, css_classes=["flat", "circular"], tooltip_text=tip)
+            b.connect("clicked", cb)
+            bar.append(b)
+        bar.append(play)
+        bar.append(stop)
+        close = Gtk.Button(icon_name="window-close-symbolic", css_classes=["flat", "circular"], tooltip_text="Close (Esc)")
+        close.connect("clicked", lambda *_: self.close_reader())
+        bar.append(close)
+        panel.append(bar)
+        panel.append(view)
+        self.over.add_overlay(panel)
+        self.reader_parts = {"view": view, "panel": panel, "art": art, "tab": tab, "play": play, "stop": stop}
+        self._reader_render()
+        play.connect("clicked", lambda *_: self.read_aloud())
+        stop.connect("clicked", lambda *_: self.speaker.stop())
+        self.reveal_bar(True)
+        if motion_on():
+            def step(v):
+                panel.set_opacity(v)
+                panel.set_margin_top(int(40 * (1 - v)))
+            a = Adw.TimedAnimation.new(panel, 0, 1, 260, Adw.CallbackAnimationTarget.new(step))
+            a.set_easing(Adw.Easing.EASE_OUT_CUBIC)
+            a.play()
+            self.reader_parts["anim"] = a
+        conf.setdefault("reader", {})
+
+    def _reader_render(self):
+        p = self.reader_parts
+        r = self.app.conf.get("reader") or {}
+        p["view"].load_html(reader_html(p["art"], r.get("theme", "light"), r.get("font", "serif"), r.get("size", 19)),
+                            p["art"].get("url") or "about:blank")
+
+    def _reader_set(self, key, value):
+        r = dict(self.app.conf.get("reader") or {})
+        r[key] = value
+        self.app.conf["reader"] = r
+        self.app.save_config()
+        p = self.reader_parts
+        if key == "size":
+            js = f"document.documentElement.style.setProperty('--fs','{int(value)}px')"
+        else:
+            js = f"document.documentElement.dataset.{key}={json.dumps(str(value))}"
+        p["view"].evaluate_javascript(js, -1, None, None, None, None)
+
+    def _reader_size(self, d):
+        r = self.app.conf.get("reader") or {}
+        self._reader_set("size", max(14, min(30, r.get("size", 19) + d)))
+
+    def _reader_font(self):
+        r = self.app.conf.get("reader") or {}
+        self._reader_set("font", "sans" if r.get("font", "serif") == "serif" else "serif")
+
+    def _reader_theme(self):
+        r = self.app.conf.get("reader") or {}
+        order = ["light", "sepia", "dark"]
+        self._reader_set("theme", order[(order.index(r.get("theme", "light")) + 1) % 3]
+                         if r.get("theme", "light") in order else "light")
+
+    def _reader_policy(self, view, decision, dtype):
+        if dtype != WebKit.PolicyDecisionType.NAVIGATION_ACTION:
+            return False
+        act = decision.get_navigation_action()
+        if act.get_navigation_type() != WebKit.NavigationType.LINK_CLICKED:
+            return False
+        url = act.get_request().get_uri() or ""
+        decision.ignore()
+        if url.startswith(("http://", "https://")):
+            tab = self.reader_parts["tab"] if self.reader_parts else self.cur
+            self.close_reader()
+            tab.load(url)
+        return True
+
+    def close_reader(self):
+        p = getattr(self, "reader_parts", None)
+        if not p:
+            return False
+        self.reader_parts = None
+        self.speaker.stop()
+        p["view"].stop_loading()
+        p["view"].try_close()
+        if p["panel"].get_parent() is self.over:
+            self.over.remove_overlay(p["panel"])
+        return True
+
+    def read_aloud(self):
+        p = self.reader_parts
+        if not p:
+            return
+        sp = self.speaker
+        if sp.playing:
+            sp.toggle()
+            p["play"].set_icon_name("media-playback-start-symbolic" if sp.paused() else
+                                    "media-playback-pause-symbolic")
+            return
+        if not sp.piper():
+            self.voice_help(missing="piper")
+            return
+        if not sp.voice():
+            self.voice_help(missing="voice")
+            return
+        chunks = speech_chunks(p["art"].get("blocks"))
+        if not chunks:
+            return
+
+        def on_chunk(k):
+            q = self.reader_parts
+            if not q:
+                return
+            q["stop"].set_visible(k is not None)
+            q["play"].set_icon_name("media-playback-pause-symbolic" if k is not None else
+                                    "media-playback-start-symbolic")
+            js = ("document.querySelectorAll('.reading').forEach(e=>e.classList.remove('reading'));" +
+                  ("" if k is None else f"const e=document.querySelector('[data-k=\"{int(k)}\"]');"
+                   "if(e){e.classList.add('reading');e.scrollIntoView({behavior:'smooth',block:'center'})}"))
+            q["view"].evaluate_javascript(js, -1, None, None, None, None)
+        sp.on_chunk = on_chunk
+        sp.start(chunks)
+        p["play"].set_icon_name("media-playback-pause-symbolic")
+        p["stop"].set_visible(True)
+
+    def voice_help(self, missing):
+        if missing == "piper":
+            dlg = Adw.AlertDialog(heading="Read aloud needs Piper",
+                                  body="Piper is the offline voice. Install it once in a terminal:\n\n"
+                                       "paru -S piper-tts\n\nthen press ▶ again.")
+            dlg.add_response("copy", "Copy the command")
+            dlg.add_response("ok", "OK")
+            dlg.connect("response", lambda _d, r: r == "copy" and self.get_clipboard().set("paru -S piper-tts"))
+            dlg.present(self)
+            return
+        dlg = Adw.AlertDialog(heading="Download the voice?",
+                              body="Read aloud uses Piper's “Alba” British English voice (about 63 MB, once, from "
+                                   "huggingface.co). It stays on this laptop.")
+        dlg.add_response("cancel", "Not now")
+        dlg.add_response("get", "Download")
+        dlg.set_response_appearance("get", Adw.ResponseAppearance.SUGGESTED)
+        dlg.connect("response", lambda _d, r: r == "get" and self.download_voice())
+        dlg.present(self)
+
+    def download_voice(self):
+        d = os.path.join(DATA_DIR, "voices")
+        os.makedirs(d, exist_ok=True)
+        session = WebKit.NetworkSession.new_ephemeral()
+        left = {"n": 2}
+        self.toast("Downloading the voice…", 4)
+
+        def one(name):
+            dl = session.download_uri(f"{VOICE_URL}{name}")
+            dest = os.path.join(d, VOICE + name)
+
+            def decide(dl_, _n):
+                dl_.set_allow_overwrite(True)
+                dl_.set_destination(dest + ".part")
+                return True
+
+            def finished(dl_):
+                if not os.path.exists(dest + ".part") or os.path.getsize(dest + ".part") < 100:
+                    return
+                os.replace(dest + ".part", dest)
+                left["n"] -= 1
+                if left["n"] == 0:
+                    self.toast("Voice ready: press ▶ to listen")
+            dl.connect("decide-destination", decide)
+            dl.connect("finished", finished)
+            dl.connect("failed", lambda _d, e: self.toast(f"Voice download failed: {e.message}"))
+        one(".onnx")
+        one(".onnx.json")
+
+    # ---------------------------------------------------------------- send to iPhone (GSConnect)
+    def send_to_phone(self, url):
+        if not url or not url.startswith(("http://", "https://")):
+            self.toast("Only web pages can go to the phone")
+            return
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        name = os.environ.get("KURO_GSCONNECT", "org.gnome.Shell.Extensions.GSConnect")
+        root = "/org/gnome/Shell/Extensions/GSConnect"
+
+        def got(conn, res):
+            try:
+                objs = conn.call_finish(res).unpack()[0]
+            except GLib.Error:
+                self.toast("📱 GSConnect isn't running, so there's no phone to send to")
+                return
+            phones = []
+            for path, ifaces in objs.items():
+                dev = ifaces.get("org.gnome.Shell.Extensions.GSConnect.Device")
+                if dev and dev.get("Paired"):
+                    phones.append((bool(dev.get("Connected")), dev.get("Name", "phone"), path))
+            if not phones:
+                self.toast("📱 No phone paired in GSConnect")
+                return
+            phones.sort(reverse=True)
+            connected, pname, path = phones[0]
+            if not connected:
+                self.toast(f"📱 {pname} isn't connected: open KDE Connect on it, then try again")
+                return
+            conn.call(name, path, "org.gtk.Actions", "Activate",
+                      GLib.Variant("(sava{sv})", ("shareUri", [GLib.Variant("s", url)], {})), None,
+                      Gio.DBusCallFlags.NONE, 8000, None,
+                      lambda c, r: self._sent(c, r, pname))
+        bus.call(name, root, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", None,
+                 GLib.VariantType("(a{oa{sa{sv}}})"), Gio.DBusCallFlags.NONE, 5000, None, got)
+
+    def _sent(self, conn, res, pname):
+        try:
+            conn.call_finish(res)
+            self.toast(f"📱 Sent to {pname}")
+        except GLib.Error:
+            self.toast(f"📱 Couldn't reach {pname}: is it awake with KDE Connect open?")
 
     # ---------------------------------------------------------------- memory: sleeping tabs + meter
     def sleep_check(self):
@@ -2557,6 +3197,7 @@ class BrowserWindow(Adw.ApplicationWindow):
                  ("Open in split", lambda: self.open_in_split(tab)),
                  ("Duplicate", lambda: self.add_tab(tab.space, url=tab.uri(), after=tab)),
                  ("Picture-in-picture", lambda: self.pip(tab))]
+        items.append(("Send to iPhone 📱", lambda: self.send_to_phone(tab.uri())))
         if tab.can_sleep():
             items.append(("Put to sleep now 💤", lambda: tab.sleep() and self.update_ram()))
         items += [(f"Move to {s.icon} {s.name}", lambda s=s: self.move_to_space(tab, s))
@@ -3161,12 +3802,12 @@ class KuroBrowser(Adw.Application):
 
         def finished(d):
             path = d.get_destination() or ""
-            if self.win and path and os.path.exists(path):
-                t = Adw.Toast(title=GLib.markup_escape_text(f"Downloaded {os.path.basename(path)}"),
-                              button_label="Open", timeout=6)
-                t.connect("button-clicked", lambda *_: Gtk.FileLauncher.new(Gio.File.new_for_path(path))
-                          .launch(self.win, None, None))
-                self.win.toasts.add_toast(t)
+            if not (self.win and path and os.path.exists(path)):
+                return
+            if self.conf["sort_downloads"]:
+                self.sort_download(path, d.get_web_view())
+            else:
+                self.download_toast(path, None)
 
         def failed(d, err):
             if self.win and not err.matches(WebKit.download_error_quark(), WebKit.DownloadError.CANCELLED_BY_USER):
@@ -3174,6 +3815,51 @@ class KuroBrowser(Adw.Application):
         dl.connect("decide-destination", dest)
         dl.connect("finished", finished)
         dl.connect("failed", failed)
+
+    def sort_download(self, path, view):
+        """File a finished download with the Downloads organiser now (hint: the module of the tab's folder)."""
+        tool = os.environ.get("KURO_TIDY") or os.path.join(ROOT, "bin", "bapirlo-tidy")
+        if not os.access(tool, os.X_OK):
+            self.download_toast(path, None)
+            return
+        tab = next((t for sp in self.spaces for t in sp.tabs if t.view is view), None)
+        hint = ""
+        if tab is not None:
+            f = next((f for f in tab.space.folders if f["id"] == tab.folder), None)
+            m = re.search(r"(?i)CS\s?(\d{4})", (f or {}).get("name", "") + " " + tab.title())
+            hint = "CS" + m.group(1) if m else ""
+        try:
+            p = Gio.Subprocess.new([tool, "--file", path] + (["--module", hint] if hint else []),
+                                   Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+        except GLib.Error:
+            self.download_toast(path, None)
+            return
+
+        def done(proc, res):
+            try:
+                _ok, out, _err = proc.communicate_utf8_finish(res)
+                r = json.loads(out or "{}")
+            except (GLib.Error, ValueError):
+                r = {}
+            if r.get("ok") and r.get("to") and os.path.exists(r["to"]):
+                self.download_toast(r["to"], r.get("folder"))
+            else:
+                self.download_toast(path, None)
+        p.communicate_utf8_async(None, None, done)
+
+    def download_toast(self, path, folder):
+        if not self.win:
+            return
+        name = os.path.basename(path)
+        where = folder.removeprefix("Documents/").removeprefix("Lessons/") if folder else ""
+        t = Adw.Toast(title=GLib.markup_escape_text(f"Downloaded {name}" + (f" → {where}" if where else "")),
+                      button_label="Show" if folder else "Open", timeout=7)
+        f = Gio.File.new_for_path(path)
+        if folder:
+            t.connect("button-clicked", lambda *_: Gtk.FileLauncher.new(f).open_containing_folder(self.win, None, None))
+        else:
+            t.connect("button-clicked", lambda *_: Gtk.FileLauncher.new(f).launch(self.win, None, None))
+        self.win.toasts.add_toast(t)
 
     # -- session
     def session_path(self):

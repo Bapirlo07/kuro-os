@@ -101,6 +101,18 @@ open(f"{fake}/11/smaps_rollup", "w").write("Rss: 900 kB\nPss: 7 kB\n")
 eq(kb.process_tree_rss(10, fake), 125 * os.sysconf("SC_PAGE_SIZE") + 7 * 1024, "shared memory counted once (Pss)")
 eq(kb.DEFAULTS["sleep_minutes"], 20, "tabs sleep after 20 minutes")
 
+# round 2, batch 2
+art = {"title": "<T>", "site": "s", "blocks": [{"t": "P", "h": "hi <img src=x onerror=alert(1)><script>x()</script>",
+                                                "x": "hi"}]}
+page = kb.reader_html(art)
+eq(("<script>x()" in page, "onerror=" in page, "&lt;T&gt;" in page, "Content-Security-Policy" in page),
+   (False, False, True, True), "reader page: no scripts, no handlers, escaped title, CSP")
+ch = kb.speech_chunks([{"t": "H2", "x": "Title"}, {"t": "PRE", "x": "code"},
+                       {"t": "P", "x": ("A sentence that goes on for a while. " * 20).strip()}])
+eq(ch[0], (0, "Title"), "speech: heading first")
+eq(all(i != 1 for i, _ in ch), True, "speech: code skipped")
+eq(all(len(t) <= 400 for _, t in ch) and len(ch) >= 3, True, "speech: long paragraph cut at sentence ends")
+
 from gi.repository import GLib, WebKit  # noqa: E402
 
 loop = GLib.MainLoop()

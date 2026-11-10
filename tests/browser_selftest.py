@@ -27,11 +27,47 @@ LONG = """<!doctype html><title>Kuro Long</title><body style="height:6000px;marg
 background:linear-gradient(#fff,#e11d2e)"><h1>Scroll me</h1></body>"""
 
 
+ARTICLE = """<!doctype html><title>Kuro Article</title><nav>Home · News · Sport NAVJUNK</nav>
+<article><h1>Version control</h1>""" + "".join(
+    f"<p>Paragraph {i}: version control keeps every change to a project, so a team can work on the same files, see who "
+    f"changed what and go back to any earlier state when something breaks.</p>" for i in range(1, 7)) + \
+    """<p>Evil <img src=x onerror="document.documentElement.dataset.pwned=1"> <a href="javascript:alert(1)">link</a></p>
+<script>window.__ran = 1</script></article><footer>FOOTJUNK</footer>"""
+
+PHONE_XML = """<node><interface name="org.freedesktop.DBus.ObjectManager"><method name="GetManagedObjects">
+<arg type="a{oa{sa{sv}}}" direction="out"/></method></interface><interface name="org.gtk.Actions">
+<method name="Activate"><arg type="s" direction="in"/><arg type="av" direction="in"/><arg type="a{sv}" direction="in"/>
+</method></interface></node>"""
+
+
+def fake_phone(sent):
+    """A paired, connected phone on the sealed session bus, answering like GSConnect."""
+    from gi.repository import Gio
+    info = Gio.DBusNodeInfo.new_for_xml(PHONE_XML)
+
+    def call(_c, _s, path, iface, method, params, inv):
+        if method == "GetManagedObjects":
+            dev = {"org.gnome.Shell.Extensions.GSConnect.Device": {
+                "Name": GLib.Variant("s", "Test iPhone"), "Connected": GLib.Variant("b", True),
+                "Paired": GLib.Variant("b", True)}}
+            inv.return_value(GLib.Variant("(a{oa{sa{sv}}})", ({"/org/gnome/Shell/Extensions/GSConnect/Device/t": dev},)))
+        else:
+            sent.append((path, params.unpack()[0], [v for v in params.unpack()[1]]))
+            inv.return_value(None)
+
+    def acquired(conn, _name):
+        conn.register_object("/org/gnome/Shell/Extensions/GSConnect", info.interfaces[0], call, None, None)
+        conn.register_object("/org/gnome/Shell/Extensions/GSConnect/Device/t", info.interfaces[1], call, None, None)
+    Gio.bus_own_name(Gio.BusType.SESSION, "os.bapirlo.TestPhone", Gio.BusNameOwnerFlags.NONE, acquired, None, None)
+
+
 def serve(folder):
     with open(os.path.join(folder, "page.html"), "w") as f:
         f.write(PAGE)
     with open(os.path.join(folder, "long.html"), "w") as f:
         f.write(LONG)
+    with open(os.path.join(folder, "article.html"), "w") as f:
+        f.write(ARTICLE)
     with open(os.path.join(folder, "video.html"), "w") as f:
         f.write(VIDEO)
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=folder)
@@ -51,6 +87,10 @@ def shot(win, path):
         return False
     win.get_renderer().render_texture(node, None).save_to_png(path)
     return True
+
+
+def app_cache():
+    return os.path.join(os.environ["KURO_BROWSER_HOME"], "cache")
 
 
 def run(App, out):
@@ -313,6 +353,7 @@ def run(App, out):
             yield 5000
             check("HTTPS first", (tab.view.get_uri() or "").startswith("https://example.com"), tab.view.get_uri())
 
+        app.conf["sort_downloads"] = False
         dl_dir = app.downloads_dir()
         outside = os.path.join(os.path.dirname(dl_dir), "outside-target")
         os.symlink(outside, os.path.join(dl_dir, "page.html"))          # dangling symlink with the same name
@@ -321,6 +362,77 @@ def run(App, out):
         saved = os.path.join(dl_dir, "page (1).html")
         check("download skips a planted symlink", not os.path.lexists(outside) and os.path.isfile(saved)
               and os.path.getsize(saved) > 0, sorted(os.listdir(dl_dir)))
+
+        # ---- round 2, batch 2: downloads filed, reader + voice, flashcards, send to phone
+        app.conf["sort_downloads"] = True
+        fold = win.new_folder(win.space, "CS2601 lectures", tabs=[tab])
+        tab.view.download_uri(base + "/long.html")
+        yield 3000
+        filed = os.path.join(dl_dir, "Documents", "Lessons", "CS2601", "long.html")
+        check("download filed into Lessons/<module of the tab's folder>", os.path.isfile(filed),
+              sorted(os.listdir(dl_dir)))
+        tab.space.folders.remove(fold)
+        win.rebuild_rows()
+
+        tab.load(base + "/article.html")
+        yield 2500
+        win.reader(tab)
+        yield 2500
+        rp = win.reader_parts
+        blocks = rp["art"]["blocks"] if rp else []
+        text = " ".join(b.get("x", "") for b in blocks)
+        check("reader finds the article", rp is not None and len(blocks) >= 6 and "NAVJUNK" not in text
+              and "FOOTJUNK" not in text, len(blocks))
+        box = []
+        js(rp["view"], "(document.documentElement.dataset.pwned||'clean') + '|' + (window.__ran||0) + '|' + document.querySelectorAll('script,[onerror]')"
+                       ".length + '|' + document.querySelectorAll('a[href^=javascript]').length", box)
+        yield 600
+        check("reader runs nothing from the page", box == ["clean|0|0|0"], box)
+        win._reader_theme()
+        yield 300
+        box = []
+        js(rp["view"], "document.documentElement.dataset.theme", box)
+        yield 400
+        check("reader theme switches", box == ["sepia"], box)
+        shot(win, os.path.join(out, "11-reader.png"))
+        win.read_aloud()
+        yield 3500
+        said = [f for f in os.listdir(os.path.join(app_cache(), "voice")) if f.endswith(".said")] \
+            if os.path.isdir(os.path.join(app_cache(), "voice")) else []
+        check("read aloud speaks paragraph by paragraph", win.speaker.i >= 1 and len(said) >= 2,
+              (win.speaker.i, len(said)))
+        box = []
+        js(rp["view"], "document.querySelectorAll('.reading').length", box)
+        yield 400
+        check("the paragraph being read is lit up", box == ["1"], box)
+        win.close_reader()
+        yield 400
+        check("reader closes and stops the voice", win.reader_parts is None and not win.speaker.playing)
+
+        js(tab.view, "(()=>{const r=document.createRange();r.selectNodeContents(document.querySelector('h1'));"
+                     "getSelection().removeAllRanges();getSelection().addRange(r);return 'ok'})()", [])
+        yield 300
+        win.make_card(tab)
+        yield 800
+        cw = getattr(win, "_card", None)
+        check("flashcard dialog takes the selection", cw is not None and cw["front"].get_text() == "Version control",
+              cw and cw["front"].get_text())
+        if cw:
+            cw["back"].get_buffer().set_text("Keeps every change")
+            cw["add"].emit("clicked")
+        yield 1500
+        card = open(os.path.join(os.environ.get("KURO_TEST_WWW", out), "card.txt")).read().split("\n") \
+            if os.path.exists(os.path.join(os.environ.get("KURO_TEST_WWW", out), "card.txt")) else []
+        check("flashcard goes to Lectern (kuro-study add)", card[:3] == ["add", "", "Version control"]
+              and "Keeps every change" in card[3] and "Source: Kuro Article" in "\n".join(card), card[:4])
+
+        sent = []
+        fake_phone(sent)
+        yield 500
+        win.send_to_phone(tab.uri())
+        yield 1500
+        check("send to iPhone hands the link to GSConnect", sent and sent[0][1] == "shareUri"
+              and sent[0][2] == [tab.uri()], sent)
 
         geo = "navigator.geolocation.getCurrentPosition(()=>{}, ()=>{})"
 
