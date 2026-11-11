@@ -28,11 +28,15 @@
             Boost a site · page transitions · EasyList + EasyPrivacy · playing media in the Dynamic Island (and
             auto picture-in-picture) · up to 4 pages at once (drag a tab onto the page) · 🔑 sign-ins in GNOME
             Keyring (never in Private)
+  Yours    sign in once and stay signed in (cookies kept per Space; never in Private) · ★ / Ctrl+D bookmarks, bookmarks
+            bar, Ctrl+Shift+O to manage them · menu → Import from Chrome… brings bookmarks, sign-ins, passwords,
+            history and search engine over (read-only, nothing leaves the computer) · Ctrl+, Settings: search
+            engine, start-up, home page, style, zoom, text size and font, privacy switches, clear data
   Keys: Ctrl+T new tab · Ctrl+W close · Ctrl+Shift+T reopen · Ctrl+L address · Ctrl+R reload · Alt+←/→ back/fwd
         Ctrl+Tab / Ctrl+Shift+Tab next/prev tab · Ctrl+1…9 tab N · Alt+1…9 Space N · Ctrl+F find · Ctrl+±/0 zoom
         Ctrl+Shift+B sidebar · Ctrl+Shift+S split · Ctrl+Shift+3/4 three/four pages · Ctrl+Shift+P picture-in-picture
         Ctrl+K palette · Ctrl+M mute · F9 reader · Ctrl+Shift+C flashcard · Ctrl+Shift+N dark site · Ctrl+Shift+X zap
-        Ctrl+Shift+I inspector
+        Ctrl+Shift+I inspector · Ctrl+D bookmark · Ctrl+Shift+O bookmarks · Ctrl+, settings · Alt+Home home
 
 Files: ~/.config/kuro-browser/config.json (settings), ~/.local/share/kuro-browser/ (per-Space site data, history),
 ~/.local/state/kuro-browser/session.json (open tabs). KURO_BROWSER_HOME=DIR keeps all of them under DIR instead.
@@ -64,6 +68,7 @@ from gi.repository import (Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Graphene, Gs
                            Secret, Soup, WebKit)
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import kuro_adblock  # noqa: E402
+import kuro_import  # noqa: E402
 
 LIST_URLS = ["https://easylist.to/easylist/easylist.txt", "https://easylist.to/easylist/easyprivacy.txt"]
 
@@ -105,7 +110,24 @@ DEFAULTS = {
     "strong_blocking": True,     # EasyList + EasyPrivacy on top of the built-in list, refreshed weekly
     "auto_pip": True,            # a playing video pops out when you switch away from its tab
     "never_save": [],            # sites you said "never" to saving a password for
+    "keep_signed_in": True,      # cookies kept on disk per Space, so sites (Gmail…) remember you after a restart
+    "tracking_prevention": True, # WebKit's Intelligent Tracking Prevention
+    "third_party_cookies": False,
+    "offer_passwords": True,     # ask to keep a password after you sign in
+    "startup": "restore",        # restore (your tabs) | newtab | home
+    "home": "",                  # home page ("" = the new tab page)
+    "home_button": False,
+    "bookmarks_bar": True,
+    "zoom": 1.0,                 # page zoom for new tabs
+    "font_size": 16,             # default page font size (px)
+    "font_family": "",           # "" = the system's
+    "style": "system",           # system | light | dark
+    "smooth_scrolling": True,
 }
+SEARCH_ENGINES = [("DuckDuckGo", "https://duckduckgo.com/?q=%s"), ("Google", "https://www.google.com/search?q=%s"),
+                  ("Bing", "https://www.bing.com/search?q=%s"), ("Brave Search", "https://search.brave.com/search?q=%s"),
+                  ("Startpage", "https://www.startpage.com/do/search?q=%s"),
+                  ("Ecosia", "https://www.ecosia.org/search?q=%s")]
 
 # --------------------------------------------------------------------------------------------- pure helpers
 LOCAL_RE = re.compile(r"^(localhost|127(\.\d{1,3}){3}|10(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}"
@@ -210,6 +232,8 @@ def load_config():
             user = json.load(f)
         if isinstance(user, dict):
             conf.update({k: v for k, v in user.items() if k in DEFAULTS and isinstance(v, type(DEFAULTS[k]))})
+            if isinstance(user.get("zoom"), int) and not isinstance(user.get("zoom"), bool):
+                conf["zoom"] = float(user["zoom"])
     except (OSError, ValueError):
         pass
     return conf
@@ -580,9 +604,160 @@ class History:
         return self.db.execute("SELECT url, title FROM visits WHERE url LIKE ? OR title LIKE ? "
                                "ORDER BY count * 2 + last / 86400 DESC LIMIT ?", (like, like, n)).fetchall()
 
+    def import_rows(self, rows):
+        """[(url, title, count, last_unix)] from another browser; keeps the higher count / later visit."""
+        rows = [(u, t or "", host_of(u), max(1, int(c or 1)), float(last or time.time()))
+                for u, t, c, last in rows if isinstance(u, str) and u.startswith(("http://", "https://"))]
+        before = self.db.total_changes
+        self.db.executemany("INSERT INTO visits (url, title, host, count, last) VALUES (?, ?, ?, ?, ?) "
+                            "ON CONFLICT(url) DO UPDATE SET count = MAX(count, excluded.count), "
+                            "last = MAX(last, excluded.last), title = COALESCE(NULLIF(title, ''), excluded.title)",
+                            rows)
+        self.db.commit()
+        return self.db.total_changes - before
+
+    def clear(self):
+        self.db.execute("DELETE FROM visits")
+        self.db.commit()
+
     def close(self):
         self.db.commit()
         self.db.close()
+
+
+def plural(n, one, many=None):
+    return f"{n} {one if n == 1 else many or one + 's'}"
+
+
+def menu_label(text, n=60):
+    """A title for a Gio.Menu item: GTK reads '_' as a keyboard hint, so double it."""
+    text = (text or "").replace("\n", " ").strip()
+    return (text[:n] + "…" if len(text) > n else text).replace("_", "__") or "(untitled)"
+
+
+SAMESITE = {"none": Soup.SameSitePolicy.NONE, "lax": Soup.SameSitePolicy.LAX, "strict": Soup.SameSitePolicy.STRICT}
+
+
+def soup_cookie(c, now=None):
+    """A cookie read from another browser (kuro_import) as a Soup.Cookie, or None if it has already expired."""
+    now = now or time.time()
+    exp = c.get("expires") or 0
+    if exp and exp <= now:
+        return None
+    age = int(min(exp - now, 400 * 86400)) if exp else -1          # -1 = until the browser closes
+    ck = Soup.Cookie.new(c["name"], c.get("value", ""), c["domain"], c.get("path") or "/", max(age, -1))
+    ck.set_secure(bool(c.get("secure")) or c["name"].startswith(("__Secure-", "__Host-")))
+    ck.set_http_only(bool(c.get("httponly")))
+    if c.get("samesite") in SAMESITE:
+        ck.set_same_site_policy(SAMESITE[c["samesite"]])
+    return ck
+
+
+class Bookmarks:
+    """Your bookmarks, for every Space: {"bar": [...], "other": [...]}. A node is {"title", "url"} or a folder
+    {"title", "children": [...]}. Kept in ~/.local/share/kuro-browser/bookmarks.json."""
+    ROOTS = ("bar", "other")
+
+    def __init__(self, path):
+        self.path = path
+        self.tree = {r: [] for r in self.ROOTS}
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                self.tree = {r: self.clean(data.get(r)) for r in self.ROOTS}
+        except (OSError, ValueError):
+            pass
+
+    @classmethod
+    def clean(cls, nodes, depth=0):
+        out = []
+        for n in nodes if isinstance(nodes, list) and depth < 40 else []:
+            if not isinstance(n, dict):
+                continue
+            title = str(n.get("title") or "")[:300]
+            if isinstance(n.get("url"), str) and re.match(r"^(https?|file|kuro):", n["url"]):
+                out.append({"title": title or n["url"], "url": n["url"]})
+            elif isinstance(n.get("children"), list):
+                out.append({"title": title or "Folder", "children": cls.clean(n["children"], depth + 1)})
+        return out
+
+    def save(self):
+        try:
+            write_json(self.path, self.tree)
+        except OSError as e:
+            print(f"kuro-browser: could not save bookmarks: {e}", file=sys.stderr)
+
+    def walk(self, nodes=None, path=()):
+        """(node, folder names above it, the list it is in) for every bookmark (not folders)."""
+        if nodes is None:
+            for r in self.ROOTS:
+                yield from self.walk(self.tree[r], ("Bookmarks bar",) if r == "bar" else ("Other bookmarks",))
+            return
+        for n in nodes:
+            if "url" in n:
+                yield n, path, nodes
+            else:
+                yield from self.walk(n["children"], path + (n["title"],))
+
+    def find(self, url):
+        return next((n for n, _p, _l in self.walk() if n["url"] == url), None) if url else None
+
+    def count(self):
+        return sum(1 for _ in self.walk())
+
+    def add(self, url, title, root="bar"):
+        if not url or self.find(url):
+            return False
+        self.tree[root].append({"title": (title or url)[:300], "url": url})
+        self.save()
+        return True
+
+    def remove(self, url):
+        hits = [(n, lst) for n, _p, lst in self.walk() if n["url"] == url]
+        for n, lst in hits:
+            lst.remove(n)
+        if hits:
+            self.save()
+        return bool(hits)
+
+    def edit(self, url, title, new_url):
+        n = self.find(url)
+        if n:
+            n["title"], n["url"] = (title or new_url)[:300], new_url
+            self.save()
+        return bool(n)
+
+    def merge(self, tree):
+        """Bring in another browser's bookmarks; ones already here (same address) are skipped."""
+        before = self.count()
+        have = {n["url"] for n, _p, _l in self.walk()}
+
+        def fresh(nodes):
+            out = []
+            for n in nodes:
+                if "url" in n:
+                    if n["url"] not in have:
+                        have.add(n["url"])
+                        out.append(n)
+                else:
+                    kids = fresh(n["children"])
+                    if kids:
+                        out.append({"title": n["title"], "children": kids})
+            return out
+        for r in self.ROOTS:
+            self.tree[r] = kuro_import.dedupe(self.tree[r] + fresh(self.clean(tree.get(r))))
+        self.save()
+        return self.count() - before
+
+    def search(self, q, n=6):
+        hits = []
+        for node, path, _l in self.walk():
+            sc = max(fuzzy_score(q, node["title"]), fuzzy_score(q, node["url"]) * 0.7)
+            if sc > 0:
+                hits.append((sc, node, path))
+        hits.sort(key=lambda h: -h[0])
+        return [(node, path) for _s, node, path in hits[:n]]
 
 
 # --------------------------------------------------------------------------------------------- pages
@@ -701,8 +876,12 @@ class Space:
             self.session = WebKit.NetworkSession.new(os.path.join(DATA_DIR, "spaces", self.id),
                                                      os.path.join(CACHE_DIR, "spaces", self.id))
             self.session.set_persistent_credential_storage_enabled(False)
-        self.session.set_itp_enabled(True)
-        self.session.get_cookie_manager().set_accept_policy(WebKit.CookieAcceptPolicy.NO_THIRD_PARTY)
+            if app.conf["keep_signed_in"]:
+                # WebKit keeps cookies in memory only unless told where to write them: without this every
+                # sign-in (Gmail…) was gone after closing the browser
+                self.session.get_cookie_manager().set_persistent_storage(
+                    self.cookie_path(), WebKit.CookiePersistentStorage.SQLITE)
+        self.apply_privacy(app.conf)
         self.session.get_website_data_manager().set_favicons_enabled(True)
         self.session.connect("download-started", lambda _s, dl: app.on_download(dl, self))
         # one content manager per Space: a page's messages (sign-ins, media…) can only ever reach its own Space
@@ -715,6 +894,15 @@ class Space:
         self.tabs = []
         self.folders = []        # [{"id", "name", "color", "open"}]
         self.current = None
+
+    def cookie_path(self):
+        return os.path.join(DATA_DIR, "spaces", self.id, "cookies.sqlite")
+
+    def apply_privacy(self, conf):
+        self.session.set_itp_enabled(bool(conf["tracking_prevention"]))
+        self.session.get_cookie_manager().set_accept_policy(
+            WebKit.CookieAcceptPolicy.ALWAYS if conf["third_party_cookies"] and not self.private
+            else WebKit.CookieAcceptPolicy.NO_THIRD_PARTY)
 
     @property
     def accent(self):
@@ -746,6 +934,8 @@ class Tab:
         app = win.app
         self.view = view or WebKit.WebView(network_session=space.session, user_content_manager=space.ucm)
         self.view.set_settings(app.wk_settings)
+        if view is None and app.conf["zoom"] != 1.0:
+            self.view.set_zoom_level(max(0.3, min(3.0, app.conf["zoom"])))
         self.view.set_hexpand(True)
         self.view.set_vexpand(True)
         self.holder = Gtk.Box(hexpand=True, vexpand=True, visible=False)
@@ -2307,6 +2497,11 @@ entry.address { border-radius: 999px; padding-left: 12px; min-height: 34px; marg
 entry.address:focus-within { min-height: 40px; margin: 0 3px; outline-color: transparent;
                              box-shadow: 0 0 0 2px alpha(@kuro_accent_bright, .7), 0 0 18px 2px alpha(@kuro_accent_bright, .30); }
 list.tabs { background: transparent; }
+.bookmarks-bar button.bm { padding: 1px 9px; min-height: 26px; border-radius: 8px; font-size: 0.92em; }
+.bookmarks-bar button.bm image { opacity: .7; }
+button.star { min-height: 24px; min-width: 24px; padding: 0 4px; opacity: .55; }
+button.star:hover, button.star.on { opacity: 1; }
+button.star.on image { color: @kuro_accent_bright; }
 list.tabs > row.kuro-tab { border-radius: 10px; margin: 1px 6px; }
 list.tabs > row.kuro-tab { transition: background-color 400ms ease; }
 list.tabs > row.kuro-tab:selected { background-color: alpha(@kuro_accent, 0.22); }
@@ -2523,13 +2718,20 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.fwd_btn.connect("clicked", lambda *_: self.go(1))
         self.reload_btn.connect("clicked", lambda *_: self.reload())
         self.hub_btn = self._hub_button()
-        for w in (self.hub_btn, self.sidebar_btn, self.back_btn, self.fwd_btn, self.reload_btn):
+        self.home_btn = Gtk.Button(icon_name="go-home-symbolic", tooltip_text="Home (Alt+Home)",
+                                   visible=app.conf["home_button"])
+        self.home_btn.connect("clicked", lambda *_: self.go_home())
+        for w in (self.hub_btn, self.sidebar_btn, self.back_btn, self.fwd_btn, self.reload_btn, self.home_btn):
             head.pack_start(w)
         self.title_lbl = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, css_classes=["heading"])
         self.lock_icon = Gtk.Image(icon_name="channel-secure-symbolic", css_classes=["lock", "dim-label"])
         tbox = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
         tbox.append(self.lock_icon)
         tbox.append(self.title_lbl)
+        self.star_btn = Gtk.Button(icon_name="non-starred-symbolic", css_classes=["flat", "star"],
+                                   tooltip_text="Bookmark this page (Ctrl+D)", valign=Gtk.Align.CENTER)
+        self.star_btn.connect("clicked", lambda *_: self.toggle_bookmark())
+        tbox.append(self.star_btn)
         self.slash = InkSlash(tbox)
         tover = Gtk.Overlay(child=tbox)
         tover.add_overlay(self.slash)
@@ -2580,6 +2782,10 @@ class BrowserWindow(Adw.ApplicationWindow):
         over.set_vexpand(True)
         content = self.content = Adw.ToolbarView()
         content.add_top_bar(self.bar)
+        self.bm_box = Gtk.Box(spacing=2, margin_start=6, margin_end=6, margin_top=1, margin_bottom=3)
+        self.bm_bar = Gtk.ScrolledWindow(child=self.bm_box, vscrollbar_policy=Gtk.PolicyType.NEVER,
+                                         hscrollbar_policy=Gtk.PolicyType.EXTERNAL, css_classes=["bookmarks-bar"])
+        content.add_top_bar(self.bm_bar)
         content.set_content(cbox)
         self.toasts = Adw.ToastOverlay(child=content)
         near_top = Gtk.EventControllerMotion()       # a hidden bar comes back when the pointer reaches the top
@@ -2597,6 +2803,7 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.connect("notify::fullscreened", self._fullscreen)
         self.connect("close-request", lambda *_: app.save_session(now=True) or False)
         self._actions()
+        self.fill_bookmarks_bar()
         app.link.connect("focus-changed", lambda *_: self.on_focus_changed())
         self.look.load()
         self.peek_parts = None
@@ -2630,6 +2837,11 @@ class BrowserWindow(Adw.ApplicationWindow):
                         ["<Control><Shift>b"]),
             "split": (lambda: self.split_btn.set_active(not self.split_btn.get_active()), ["<Control><Shift>s"]),
             "pip": (self.pip, ["<Control><Shift>p"]),
+            "bookmark": (self.toggle_bookmark, ["<Control>d"]),
+            "bookmarks": (self.bookmarks_dialog, ["<Control><Shift>o"]),
+            "settings": (self.settings_dialog, ["<Control>comma"]),
+            "import": (lambda: self.settings_dialog(page="import"), []),
+            "home": (self.go_home, ["<Alt>Home"]),
             "inspector": (lambda: self.cur and self.cur.view.get_inspector().show(),
                           ["<Control><Shift>i", "F12"]),
             "focus-sites": (self.focus_sites_dialog, []),
@@ -2676,6 +2888,12 @@ class BrowserWindow(Adw.ApplicationWindow):
             sc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(f"<Alt>{i}"),
                                              Gtk.CallbackAction.new(lambda *_a, i=i: self.nth_space(i) or True)))
         self.add_controller(sc)
+        for name, cb in (("open-url", lambda u: self.open_text(u, new=False)),
+                         ("open-url-new", lambda u: self.open_text(u, new=True)),
+                         ("bm-delete", self._bm_delete)):
+            a = Gio.SimpleAction.new(name, GLib.VariantType.new("s"))
+            a.connect("activate", lambda _a, v, cb=cb: cb(v.get_string()))
+            self.add_action(a)
         for key in ("bar_wallpaper", "bar_tint", "bar_autohide", "transitions"):
             a = Gio.SimpleAction.new_stateful(key.replace("_", "-"), None,
                                               GLib.Variant.new_boolean(self.app.conf[key]))
@@ -2694,6 +2912,11 @@ class BrowserWindow(Adw.ApplicationWindow):
 
     def _menu_button(self):
         menu = Gio.Menu()
+        top = Gio.Menu()
+        top.append("Settings  (Ctrl+,)", "win.settings")
+        top.append("Bookmarks  (Ctrl+Shift+O)", "win.bookmarks")
+        top.append("Import from Chrome…", "win.import")
+        menu.append_section(None, top)
         menu.append("Command palette  (Ctrl+K)", "win.palette")
         menu.append("Pin / unpin tab", "win.pin")
         menu.append("Put background tabs to sleep", "win.sleep-now")
@@ -3054,6 +3277,11 @@ class BrowserWindow(Adw.ApplicationWindow):
     # ---------------------------------------------------------------- command palette
     PALETTE_ACTIONS = [
         ("New tab", "new-tab", "Ctrl+T", "tab-new-symbolic"),
+        ("Settings", "settings", "Ctrl+,", "emblem-system-symbolic"),
+        ("Bookmark this page / remove the bookmark", "bookmark", "Ctrl+D", "starred-symbolic"),
+        ("Bookmarks", "bookmarks", "Ctrl+Shift+O", "user-bookmarks-symbolic"),
+        ("Import bookmarks, history, sign-ins and passwords from Chrome", "import", "", "document-revert-symbolic"),
+        ("Home page", "home", "Alt+Home", "go-home-symbolic"),
         ("Close tab", "close-tab", "Ctrl+W", "window-close-symbolic"),
         ("Reopen closed tab", "reopen", "Ctrl+Shift+T", "edit-undo-symbolic"),
         ("Split view on / off", "split", "Ctrl+Shift+S", "view-dual-symbolic"),
@@ -3132,6 +3360,9 @@ class BrowserWindow(Adw.ApplicationWindow):
             for t in sp.tabs:
                 sub = f"{sp.icon} {sp.name}  ·  {host_of(t.uri()) or t.uri()}" + ("  ·  💤" if t.asleep else "")
                 items.append(("Tab", t.title(), sub, "view-paged-symbolic", lambda t=t: self.select(t)))
+        for node, path, _l in self.app.bookmarks.walk():
+            items.append(("Bookmark", node["title"], " › ".join(path) + "  ·  " + (host_of(node["url"]) or node["url"]),
+                          "starred-symbolic", lambda u=node["url"]: self.open_text(u, new=True)))
         for ai in self.hub_apps():
             items.append(("App", ai.get_display_name(), ai.get_description() or "", "application-x-executable",
                           lambda ai=ai: self._launch(ai)))
@@ -3143,7 +3374,7 @@ class BrowserWindow(Adw.ApplicationWindow):
         for kind, title, sub, icon, run in items:
             sc = max(fuzzy_score(q, title), fuzzy_score(q, sub) * 0.6) if q else 1.0
             if sc > 0:
-                bonus = {"Tab": 0.3, "Action": 0.2, "App": 0.1}.get(kind, 0) if q else 0
+                bonus = {"Tab": 0.3, "Bookmark": 0.25, "Action": 0.2, "App": 0.1}.get(kind, 0) if q else 0
                 out.append((sc + bonus, kind, title, sub, icon, run))
         if q and self.app.history and not self.space.private:
             for url, title in self.app.history.search(q, 6):
@@ -3911,7 +4142,7 @@ class BrowserWindow(Adw.ApplicationWindow):
         origin = login_origin(tab.uri())
         user, pw = str(msg.get("user") or "")[:200], str(msg.get("pass") or "")
         if (tab.space.private or not origin or not pw or len(pw) > 1000 or msg.get("origin") != origin
-                or origin in self.app.conf["never_save"]):
+                or origin in self.app.conf["never_save"] or not self.app.conf["offer_passwords"]):
             return
         key = (origin, user, pw)
         if key == getattr(self, "_last_login", None):
@@ -4379,6 +4610,7 @@ class BrowserWindow(Adw.ApplicationWindow):
         self.set_title(f"{title} — Kuro Browser")
         uri = tab.view.get_uri() or ""
         self._sync_lock(tab, uri)
+        self.sync_star(uri)
         if switched:
             self.sync_key()
             self.slash.play()
@@ -4563,7 +4795,10 @@ class BrowserWindow(Adw.ApplicationWindow):
         q = self.address.get_text().strip()
         while (r := self.sugg_list.get_row_at_index(0)) is not None:
             self.sugg_list.remove(r)
-        hits = self.app.history.search(q) if (q and self.app.history and not self.space.private) else []
+        hits = [(n["url"], "★ " + n["title"]) for n, _p in self.app.bookmarks.search(q, 3)] if q else []
+        seen = {u for u, _t in hits}
+        if q and self.app.history and not self.space.private:
+            hits += [(u, t) for u, t in self.app.history.search(q) if u not in seen][:6 - min(len(hits), 3)]
         if not hits:
             self.sugg.popdown()
             return
@@ -4688,6 +4923,541 @@ class BrowserWindow(Adw.ApplicationWindow):
             tab.view.load_uri(url)
         return GLib.SOURCE_REMOVE
 
+    # ---------------------------------------------------------------- bookmarks
+    def sync_star(self, uri=None):
+        if uri is None:
+            uri = (self.cur.view.get_uri() or "") if self.cur else ""
+        web = uri.startswith(("http://", "https://", "file:"))
+        on = web and self.app.bookmarks.find(uri) is not None
+        self.star_btn.set_visible(web)
+        self.star_btn.set_icon_name("starred-symbolic" if on else "non-starred-symbolic")
+        self.star_btn.set_tooltip_text("Remove the bookmark (Ctrl+D)" if on else "Bookmark this page (Ctrl+D)")
+        (self.star_btn.add_css_class if on else self.star_btn.remove_css_class)("on")
+
+    def toggle_bookmark(self):
+        uri = (self.cur.view.get_uri() or "") if self.cur else ""
+        if not uri.startswith(("http://", "https://", "file:")):
+            return
+        bm = self.app.bookmarks
+        if bm.find(uri):
+            bm.remove(uri)
+            self.toast("Bookmark removed")
+        else:
+            bm.add(uri, self.cur.title())
+            self.toast("★ Bookmarked" + (" — it's on the bookmarks bar" if self.app.conf["bookmarks_bar"] else ""))
+        self.bookmarks_changed()
+
+    def bookmarks_changed(self):
+        self.fill_bookmarks_bar()
+        self.sync_star()
+
+    def fill_bookmarks_bar(self):
+        box = self.bm_box
+        while (c := box.get_first_child()) is not None:
+            box.remove(c)
+        nodes = self.app.bookmarks.tree["bar"]
+        self.bm_bar.set_visible(bool(self.app.conf["bookmarks_bar"] and nodes))
+        for n in nodes[:150]:
+            box.append(self._bm_widget(n))
+
+    def _bm_widget(self, n):
+        b = Gtk.Box(spacing=5)
+        b.append(Gtk.Image(icon_name="web-browser-symbolic" if "url" in n else "folder-symbolic", pixel_size=14))
+        b.append(Gtk.Label(label=n["title"], ellipsize=Pango.EllipsizeMode.END, max_width_chars=22))
+        if "url" not in n:
+            return Gtk.MenuButton(child=b, css_classes=["flat", "bm"], menu_model=self._bm_model(n["children"]),
+                                  tooltip_text=n["title"])
+        url = n["url"]
+        btn = Gtk.Button(child=b, css_classes=["flat", "bm"], tooltip_text=f"{n['title']}\n{url}")
+        btn.connect("clicked", lambda *_: self.open_text(url, new=False))
+        mid = Gtk.GestureClick(button=2)
+        mid.connect("released", lambda *_: self.open_text(url, new=True))
+        btn.add_controller(mid)
+        right = Gtk.GestureClick(button=3)
+        right.connect("pressed", lambda *_: self._bm_menu(btn, url))
+        btn.add_controller(right)
+        return btn
+
+    def _bm_model(self, nodes, depth=0):
+        m = Gio.Menu()
+        for n in nodes[:300]:
+            if "url" in n:
+                it = Gio.MenuItem.new(menu_label(n["title"]), None)
+                it.set_action_and_target_value("win.open-url", GLib.Variant.new_string(n["url"]))
+                m.append_item(it)
+            elif depth < 8:
+                m.append_submenu(menu_label(n["title"]), self._bm_model(n["children"], depth + 1))
+        if m.get_n_items() == 0:
+            m.append("Empty folder", "win.no-such-action")
+        return m
+
+    def _bm_menu(self, btn, url):
+        m = Gio.Menu()
+        for label, act in (("Open in a new tab", "win.open-url-new"), ("Delete", "win.bm-delete")):
+            it = Gio.MenuItem.new(label, None)
+            it.set_action_and_target_value(act, GLib.Variant.new_string(url))
+            m.append_item(it)
+        m.append("Edit bookmarks…", "win.bookmarks")
+        pop = Gtk.PopoverMenu.new_from_model(m)
+        pop.set_has_arrow(False)
+        pop.set_parent(btn)
+        pop.connect("closed", lambda p: GLib.idle_add(lambda: p.unparent() if p.get_parent() else None))
+        pop.popup()
+
+    def _bm_delete(self, url):
+        if self.app.bookmarks.remove(url):
+            self.toast("Bookmark removed")
+            self.bookmarks_changed()
+
+    def go_home(self):
+        self.open_text(self.app.home_url(), new=not self.cur)
+
+    def bookmarks_dialog(self):
+        bm = self.app.bookmarks
+        dlg = Adw.Dialog(title="Bookmarks", content_width=600, content_height=640)
+        tv = Adw.ToolbarView()
+        hb = Adw.HeaderBar()
+        tv.add_top_bar(hb)
+        here = Gtk.Button(icon_name="starred-symbolic", tooltip_text="Bookmark this page")
+        here.connect("clicked", lambda *_: (self.toggle_bookmark(), fill()))
+        hb.pack_start(here)
+        search = Gtk.SearchEntry(placeholder_text="Search bookmarks", margin_start=12, margin_end=12, margin_top=6)
+        lst = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE, margin_start=12,
+                          margin_end=12, margin_top=10, margin_bottom=12, valign=Gtk.Align.START)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.append(search)
+        box.append(Gtk.ScrolledWindow(child=lst, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        tv.set_content(box)
+        dlg.set_child(tv)
+
+        def fill(*_):
+            while (r := lst.get_row_at_index(0)) is not None:
+                lst.remove(r)
+            q = search.get_text().strip()
+            rows = bm.search(q, 400) if q else [(n, p) for n, p, _l in bm.walk()]
+            if not rows:
+                lst.append(Adw.ActionRow(title="No bookmarks yet" if not q else "Nothing matches",
+                                         subtitle="Press ★ (Ctrl+D) on a page, or menu → Import from Chrome…"))
+            for n, path in rows[:400]:
+                r = Adw.ActionRow(title=n["title"], subtitle=" › ".join(path) + "  ·  " + n["url"],
+                                  use_markup=False, activatable=True, title_lines=1, subtitle_lines=1)
+                r.connect("activated", lambda _r, u=n["url"]: (dlg.close(), self.open_text(u, new=True)))
+                ed = Gtk.Button(icon_name="document-edit-symbolic", css_classes=["flat"], valign=Gtk.Align.CENTER,
+                                tooltip_text="Edit")
+                ed.connect("clicked", lambda _b, n=n: edit(n))
+                rm = Gtk.Button(icon_name="user-trash-symbolic", css_classes=["flat"], valign=Gtk.Align.CENTER,
+                                tooltip_text="Delete")
+                rm.connect("clicked", lambda _b, u=n["url"]: (bm.remove(u), self.bookmarks_changed(), fill()))
+                r.add_suffix(ed)
+                r.add_suffix(rm)
+                lst.append(r)
+
+        def edit(n):
+            ad = Adw.AlertDialog(heading="Edit bookmark")
+            fields = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+            t = Adw.EntryRow(title="Name", text=n["title"])
+            u = Adw.EntryRow(title="Address", text=n["url"])
+            fields.append(t)
+            fields.append(u)
+            ad.set_extra_child(fields)
+            ad.add_response("cancel", "Cancel")
+            ad.add_response("save", "Save")
+            ad.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+
+            def answered(_d, resp):
+                url = to_url(u.get_text(), self.app.conf["search"]) if resp == "save" else None
+                if url:
+                    bm.edit(n["url"], t.get_text().strip(), url)
+                    self.bookmarks_changed()
+                    fill()
+            ad.connect("response", answered)
+            ad.present(self)
+        search.connect("search-changed", fill)
+        fill()
+        dlg.present(self)
+
+    # ---------------------------------------------------------------- settings
+    def settings_dialog(self, page=None):
+        app, conf = self.app, self.app.conf
+        dlg = Adw.PreferencesDialog(title="Settings", search_enabled=True)
+
+        def save():
+            app.save_config()
+
+        def switch(group, key, title, subtitle="", after=None):
+            r = Adw.SwitchRow(title=title, subtitle=subtitle, active=bool(conf[key]))
+
+            def changed(row, _p):
+                conf[key] = row.get_active()
+                save()
+                if after:
+                    after()
+            r.connect("notify::active", changed)
+            group.add(r)
+            return r
+
+        def bar_switch(group, key, title):          # these already have window actions that redraw the bar
+            r = Adw.SwitchRow(title=title, active=bool(conf[key]))
+            r.connect("notify::active", lambda row, _p: self.lookup_action(key.replace("_", "-")).change_state(
+                GLib.Variant.new_boolean(row.get_active())))
+            group.add(r)
+
+        def combo(group, title, options, current, on_pick, subtitle=""):
+            vals = [v for _l, v in options]
+            r = Adw.ComboRow(title=title, subtitle=subtitle, model=Gtk.StringList.new([lbl for lbl, _v in options]))
+            r.set_selected(vals.index(current) if current in vals else 0)
+            r.connect("notify::selected", lambda row, _p: on_pick(vals[row.get_selected()]))
+            group.add(r)
+            return r
+
+        def button(group, title, cb):
+            r = Adw.ButtonRow(title=title)
+            r.connect("activated", lambda *_: cb())
+            group.add(r)
+            return r
+
+        def page_(name, title, icon):
+            p = Adw.PreferencesPage(name=name, title=title, icon_name=icon)
+            dlg.add(p)
+            return p
+
+        # -- General
+        pg = page_("general", "General", "emblem-system-symbolic")
+        g = Adw.PreferencesGroup(title="Search")
+        engines = list(SEARCH_ENGINES)
+        if conf["search"] not in [u for _n, u in engines]:
+            engines.append(("Your own (below)", conf["search"]))
+        custom = Adw.EntryRow(title="Search address — %s is where your words go", text=conf["search"],
+                              show_apply_button=True)
+
+        def pick_engine(url):
+            conf["search"] = url
+            custom.set_text(url)
+            save()
+        combo(g, "Search engine", engines, conf["search"], pick_engine)
+
+        def own(e):
+            url = e.get_text().strip()
+            if re.match(r"^https?://\S+$", url) and url.count("%s") == 1:
+                conf["search"] = url
+                save()
+                self.toast("Search engine changed")
+            else:
+                self.toast("The address needs to start with https:// and have one %s in it")
+        custom.connect("apply", own)
+        g.add(custom)
+        pg.add(g)
+
+        g = Adw.PreferencesGroup(title="When Kuro Browser opens")
+        combo(g, "Open with", [("Your tabs from last time", "restore"), ("A new tab", "newtab"),
+                               ("Your home page", "home")], conf["startup"],
+              lambda v: (conf.__setitem__("startup", v), save()))
+        home = Adw.EntryRow(title="Home page (empty = the new tab page)", text=conf["home"], show_apply_button=True)
+
+        def set_home(e):
+            conf["home"] = e.get_text().strip()
+            save()
+            self.toast("Home page saved")
+        home.connect("apply", set_home)
+        g.add(home)
+        switch(g, "home_button", "Home button in the top bar", after=lambda: self.home_btn.set_visible(
+            conf["home_button"]))
+        pg.add(g)
+
+        g = Adw.PreferencesGroup(title="Bookmarks")
+        switch(g, "bookmarks_bar", "Bookmarks bar", "Under the top bar. ★ or Ctrl+D adds the page you're on",
+               after=self.fill_bookmarks_bar)
+        button(g, "Manage bookmarks…", lambda: (dlg.close(), self.bookmarks_dialog()))
+        pg.add(g)
+
+        # -- Appearance
+        pg = page_("look", "Appearance", "applications-graphics-symbolic")
+        g = Adw.PreferencesGroup()
+        combo(g, "Style", [("Follow the system", "system"), ("Light", "light"), ("Dark", "dark")], conf["style"],
+              lambda v: (conf.__setitem__("style", v), save(), app.apply_style()))
+        zooms = [(f"{p} %", p / 100) for p in (67, 75, 80, 90, 100, 110, 125, 150, 175, 200)]
+        cur_zoom = min((z for _l, z in zooms), key=lambda z: abs(z - conf["zoom"]))
+
+        def set_zoom(z):
+            conf["zoom"] = float(z)
+            save()
+            for sp in app.spaces:
+                for t in sp.tabs:
+                    t.view.set_zoom_level(z)
+        combo(g, "Page zoom", zooms, cur_zoom, set_zoom, subtitle="Ctrl + and Ctrl − still change one page")
+        size = Adw.SpinRow.new_with_range(9, 32, 1)
+        size.set_title("Text size")
+        size.set_subtitle("For pages that don't choose their own")
+        size.set_value(conf["font_size"])
+
+        def set_size(row, _p):
+            conf["font_size"] = int(row.get_value())
+            save()
+            app.apply_page_settings()
+        size.connect("notify::value", set_size)
+        g.add(size)
+        font = Adw.ActionRow(title="Page font", subtitle=conf["font_family"] or "The system's")
+        fb = Gtk.FontDialogButton(dialog=Gtk.FontDialog(title="Page font"), level=Gtk.FontLevel.FAMILY,
+                                  use_size=False, valign=Gtk.Align.CENTER)
+        fd0 = Pango.FontDescription()
+        fd0.set_family(conf["font_family"] or app._sys_fonts[0] or "Sans")
+        fb.set_font_desc(fd0)
+
+        def set_font(btn, _p):
+            fd = btn.get_font_desc()
+            fam = fd.get_family() if fd else ""
+            if fam and fam != conf["font_family"]:
+                conf["font_family"] = fam
+                font.set_subtitle(fam)
+                save()
+                app.apply_page_settings()
+        fb.connect("notify::font-desc", set_font)
+        reset = Gtk.Button(icon_name="edit-undo-symbolic", css_classes=["flat"], valign=Gtk.Align.CENTER,
+                           tooltip_text="Back to the system font")
+
+        def unset_font(*_):
+            conf["font_family"] = ""
+            fd = Pango.FontDescription()
+            fd.set_family(app._sys_fonts[0] or "Sans")
+            fb.set_font_desc(fd)
+            conf["font_family"] = ""
+            font.set_subtitle("The system's")
+            save()
+            app.apply_page_settings()
+        reset.connect("clicked", unset_font)
+        font.add_suffix(fb)
+        font.add_suffix(reset)
+        g.add(font)
+        switch(g, "smooth_scrolling", "Smooth scrolling", after=app.apply_page_settings)
+        pg.add(g)
+        g = Adw.PreferencesGroup(title="Top bar")
+        bar_switch(g, "bar_wallpaper", "Your wallpaper behind the bar")
+        bar_switch(g, "bar_tint", "Tint the bar with each site's colour")
+        bar_switch(g, "bar_autohide", "Hide the bar while scrolling down")
+        bar_switch(g, "transitions", "Page transitions")
+        button(g, "This Space's colour and picture…", lambda: (dlg.close(), self.space_look_dialog()))
+        pg.add(g)
+
+        # -- Privacy & sign-ins
+        pg = page_("privacy", "Privacy", "security-high-symbolic")
+        g = Adw.PreferencesGroup(title="Signing in")
+        switch(g, "keep_signed_in", "Stay signed in to sites",
+               "Gmail, YouTube and other sites remember you after you close Kuro Browser. Each Space keeps its "
+               "own. Private never does. Takes effect the next time Kuro Browser opens",
+               after=lambda: self.toast("Takes effect the next time Kuro Browser opens"))
+        switch(g, "offer_passwords", "Offer to keep passwords", "In GNOME Keyring, per Space; 🔑 fills them in")
+        pg.add(g)
+        g = Adw.PreferencesGroup(title="Blocking")
+        switch(g, "block_trackers", "Block trackers and ads", after=lambda: (app.compile_filters(), self._refresh()))
+        switch(g, "strong_blocking", "EasyList + EasyPrivacy", "Much stronger blocking, refreshed weekly",
+               after=app.compile_filters)
+        switch(g, "https_first", "HTTPS first", "Plain http only when a site has no https")
+        privacy = (lambda: [sp.apply_privacy(conf) for sp in app.spaces])
+        switch(g, "tracking_prevention", "Tracking prevention", "WebKit forgets cookies of sites that follow you "
+               "around but that you never visit yourself", after=privacy)
+        switch(g, "third_party_cookies", "Allow third-party cookies",
+               "Some sign-in buttons and embedded videos need them. Off is safer", after=privacy)
+        pg.add(g)
+        g = Adw.PreferencesGroup(title="Clear browsing data")
+        for sp in [x for x in app.spaces if not x.private]:
+            button(g, f"Sign out everywhere in {sp.icon} {sp.name} (cookies and site data)",
+                   lambda sp=sp: self._confirm(
+                       f"Clear {sp.name}'s cookies and site data?", "You'll be signed out of every site in this Space.",
+                       "Clear", lambda: sp.session.get_website_data_manager().clear(
+                           WebKit.WebsiteDataTypes.ALL, 0, None,
+                           lambda *_a: self.toast(f"{sp.name}: cookies and site data cleared"))))
+        button(g, "Clear history", lambda: self._confirm(
+            "Clear your history?", "Every Space's history goes. Bookmarks and open tabs stay.", "Clear",
+            lambda: (app.history.clear(), self.toast("History cleared"))))
+        pg.add(g)
+
+        # -- Tabs & focus
+        pg = page_("tabs", "Tabs", "view-paged-symbolic")
+        g = Adw.PreferencesGroup()
+        sl = Adw.SpinRow.new_with_range(0, 240, 5)
+        sl.set_title("Put unseen tabs to sleep after (minutes)")
+        sl.set_subtitle("Saves memory. 0 = never")
+        sl.set_value(conf["sleep_minutes"])
+        sl.connect("notify::value", lambda row, _p: (conf.__setitem__("sleep_minutes", int(row.get_value())), save()))
+        g.add(sl)
+        switch(g, "auto_pip", "Pop a playing video out when you switch tabs")
+        switch(g, "sort_downloads", "File downloads into the right folder (Lessons/<module>…)")
+        pg.add(g)
+        g = Adw.PreferencesGroup(title="Focus")
+        switch(g, "focus_block_sites", "During a focus block only focus sites open", after=self.on_focus_changed)
+        button(g, "Focus sites…", lambda: (dlg.close(), self.focus_sites_dialog()))
+        pg.add(g)
+
+        # -- Import
+        pg = page_("import", "Import", "document-revert-symbolic")
+        self._import_group(pg)
+        if page:
+            dlg.set_visible_page_name(page)
+        dlg.present(self)
+
+    def _refresh(self):
+        if self.cur:
+            self.on_tab_changed(self.cur)
+
+    def _confirm(self, heading, body, verb, then):
+        ad = Adw.AlertDialog(heading=heading, body=body)
+        ad.add_response("cancel", "Cancel")
+        ad.add_response("go", verb)
+        ad.set_response_appearance("go", Adw.ResponseAppearance.DESTRUCTIVE)
+        ad.connect("response", lambda _d, r: r == "go" and then())
+        ad.present(self)
+
+    # ---------------------------------------------------------------- import from Chrome
+    def _import_group(self, pg):
+        profs = kuro_import.profiles()
+        g = Adw.PreferencesGroup(title="Bring everything over from Chrome",
+                                 description="Copied from Chrome on this computer. Nothing is sent anywhere and Chrome "
+                                             "is left exactly as it is, so you can do this again any time.")
+        pg.add(g)
+        if not profs:
+            g.add(Adw.ActionRow(title="No Chrome, Chromium, Brave, Edge or Vivaldi profile found"))
+            return
+        src = Adw.ComboRow(title="From", model=Gtk.StringList.new([p.label for p in profs]))
+        g.add(src)
+        spaces = [sp for sp in self.app.spaces if not sp.private]
+        dst = Adw.ComboRow(title="Into Space", subtitle="Sign-ins and passwords go into this Space only",
+                           model=Gtk.StringList.new([f"{sp.icon} {sp.name}" for sp in spaces]))
+        dst.set_selected(spaces.index(self.space) if self.space in spaces else 0)
+        g.add(dst)
+        what = {}
+        g2 = Adw.PreferencesGroup(title="What to bring")
+        pg.add(g2)
+        for key, title, sub in (
+                ("bookmarks", "Bookmarks", "Chrome's bookmarks bar goes on Kuro's bookmarks bar"),
+                ("cookies", "Stay signed in", "Your sign-ins (Gmail, YouTube, …) come along, so you don't log in "
+                                              "again"),
+                ("passwords", "Saved passwords", "Into GNOME Keyring; 🔑 in the address box fills them in"),
+                ("history", "History", "So the address box and new tab page know your sites"),
+                ("settings", "Search engine, home page and text size", "")):
+            r = Adw.SwitchRow(title=title, subtitle=sub, active=True)
+            g2.add(r)
+            what[key] = r
+        g3 = Adw.PreferencesGroup()
+        pg.add(g3)
+        go = Adw.ButtonRow(title="Import now", css_classes=["suggested-action"])
+        status = Gtk.Label(wrap=True, xalign=0, css_classes=["dim-label"], margin_top=10, visible=False,
+                           selectable=True)
+        g3.add(go)
+        g3.add(status)
+
+        def report(text, busy=False):
+            status.set_visible(bool(text))
+            status.set_label(text)
+            go.set_sensitive(not busy)
+            go.set_title("Importing…" if busy else "Import now")
+        go.connect("activated", lambda *_: self.run_import(profs[src.get_selected()], spaces[dst.get_selected()],
+                                                            {k: r.get_active() for k, r in what.items()}, report))
+
+    def run_import(self, prof, space, what, report=None):
+        """Read the other browser in a thread (the keyring may take a moment), then bring things in here."""
+        report = report or (lambda text, busy=False: None)
+        if space.private or not any(what.values()):
+            return
+        report(f"Reading {prof.browser}…", busy=True)
+
+        def work():
+            res = {}
+            try:
+                key = kuro_import.safe_storage_key(prof) if (what.get("cookies") or what.get("passwords")) else None
+                res["no_key"] = bool(what.get("cookies") or what.get("passwords")) and key is None
+                if what.get("bookmarks"):
+                    res["bookmarks"] = prof.bookmarks()
+                if what.get("history"):
+                    res["history"] = prof.history()
+                if what.get("settings"):
+                    res["settings"] = prof.settings()
+                if what.get("cookies"):
+                    res["cookies"] = prof.cookies(key)
+                if what.get("passwords") and key:
+                    res["passwords"] = prof.passwords(key)
+            except Exception as e:  # noqa: BLE001 - shown to the owner, never crashes the browser
+                res["error"] = f"{type(e).__name__}: {e}"
+            GLib.idle_add(lambda: self._import_done(prof, space, res, report) and False)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _import_done(self, prof, space, res, report):
+        if res.get("error"):
+            report(f"Couldn't read {prof.browser}: {res['error']}")
+            return
+        app, done, notes = self.app, [], []
+        if "bookmarks" in res:
+            done.append(plural(app.bookmarks.merge(res["bookmarks"]), "new bookmark"))
+            self.bookmarks_changed()
+        if "history" in res:
+            app.history.import_rows(res["history"])
+            done.append(plural(len(res["history"]), "history entry", "history entries"))
+        if "settings" in res:
+            st = res["settings"]
+            if st.get("search"):
+                app.conf["search"] = st["search"]
+            if st.get("home"):
+                app.conf["home"] = st["home"]
+            if st.get("font_size"):
+                app.conf["font_size"] = st["font_size"]
+            app.save_config()
+            app.apply_page_settings()
+            done += [what for what, there in (("search engine", st.get("search")), ("home page", st.get("home")),
+                                              ("text size", st.get("font_size"))) if there]
+        if res.get("no_key"):
+            notes.append(f"GNOME Keyring didn't give out {prof.browser}'s key, so most sign-ins and passwords "
+                         "couldn't be read (is the keyring unlocked?)")
+        if not app.conf["keep_signed_in"]:
+            notes.append("“Stay signed in” is off (Settings → Privacy), so these sign-ins last until you close the "
+                         "browser")
+        left = [0]
+        counts = {"cookies": 0, "passwords": 0}
+
+        def one(kind, ok):
+            counts[kind] += bool(ok)
+            left[0] -= 1
+            if left[0] == 0:
+                finish()
+
+        def finish():
+            parts = [d for d in done if not d.startswith("0 ")]
+            if "cookies" in res:
+                parts.append(plural(counts["cookies"], "sign-in cookie") + f" into {space.icon} {space.name}")
+            if "passwords" in res:
+                parts.append(plural(counts["passwords"], "password") + " into GNOME Keyring")
+            text = "✓ Brought over " + ", ".join(parts) + "." if parts else "Nothing to bring over."
+            if "cookies" in res and counts["cookies"]:
+                text += f" Open Gmail in {space.name} to check you're signed in."
+            report("\n".join([text] + notes))
+            self.toast("Import from " + prof.browser + " done")
+        jobs = []
+        cm = space.session.get_cookie_manager()
+        now = time.time()
+        for c in res.get("cookies", []):
+            try:
+                ck = soup_cookie(c, now)
+            except (TypeError, KeyError):
+                ck = None
+            if ck:
+                jobs.append(lambda ck=ck: cm.add_cookie(ck, None, lambda m, r: one("cookies", self._ok(
+                    lambda: m.add_cookie_finish(r)))))
+        for origin, user, pw in res.get("passwords", []):
+            if origin not in app.conf["never_save"]:
+                jobs.append(lambda o=origin, u=user, p=pw: Logins.save(o, u, p, space.id,
+                                                                       lambda ok: one("passwords", ok)))
+        left[0] = len(jobs)
+        if not jobs:
+            finish()
+        for j in jobs:
+            j()
+        return False
+
+    @staticmethod
+    def _ok(fn):
+        try:
+            return fn() is not False
+        except GLib.Error:
+            return False
+
     def focus_sites_dialog(self):
         dlg = Adw.Dialog(title="Focus sites", content_width=440, content_height=520)
         tv = Adw.ToolbarView()
@@ -4801,7 +5571,7 @@ class KuroBrowser(Adw.Application):
     # -- startup
     def do_startup(self):
         Adw.Application.do_startup(self)
-        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.DEFAULT)
+        self.apply_style()
         css = Gtk.CssProvider()
         css.load_from_string(CSS)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
@@ -4809,6 +5579,7 @@ class KuroBrowser(Adw.Application):
         for d in (CONF_DIR, DATA_DIR, CACHE_DIR, STATE_DIR):
             os.makedirs(d, mode=0o700, exist_ok=True)
         self.history = History(os.path.join(DATA_DIR, "history.sqlite"))
+        self.bookmarks = Bookmarks(os.path.join(DATA_DIR, "bookmarks.json"))
         self.link = KuroLink()
         ctx = WebKit.WebContext.get_default()
         ctx.register_uri_scheme("kuro", self.on_kuro)
@@ -4821,6 +5592,7 @@ class KuroBrowser(Adw.Application):
         s.set_enable_webrtc(True)
         s.set_enable_media_stream(True)
         s.set_enable_encrypted_media(False)
+        self.apply_page_settings()
         self.trackers = None
         self.spaces = [Space(self, d) for d in self.conf["spaces"] if isinstance(d, dict) and d.get("id")]
         if not self.spaces:
@@ -4829,6 +5601,25 @@ class KuroBrowser(Adw.Application):
         self.compile_filters()
         GLib.timeout_add_seconds(int(os.environ.get("KURO_LISTS_DELAY", "20")), self.lists_check)
         GLib.timeout_add_seconds(6 * 3600, lambda: self.lists_check() or True)
+
+    def apply_style(self):
+        Adw.StyleManager.get_default().set_color_scheme({"light": Adw.ColorScheme.FORCE_LIGHT,
+                                                         "dark": Adw.ColorScheme.FORCE_DARK}.get(
+            self.conf["style"], Adw.ColorScheme.DEFAULT))
+
+    def apply_page_settings(self):
+        s = self.wk_settings
+        if not hasattr(self, "_sys_fonts"):
+            self._sys_fonts = (s.get_default_font_family(), s.get_sans_serif_font_family())
+        s.set_default_font_size(max(6, min(72, int(self.conf["font_size"]))))
+        fam = self.conf["font_family"].strip()
+        s.set_default_font_family(fam or self._sys_fonts[0])
+        s.set_sans_serif_font_family(fam or self._sys_fonts[1])
+        s.set_enable_smooth_scrolling(bool(self.conf["smooth_scrolling"]))
+
+    def home_url(self):
+        h = self.conf["home"].strip()
+        return (h if re.match(r"^(https?|file|kuro):", h) else to_url(h, self.conf["search"])) if h else NEWTAB
 
     @property
     def ucms(self):
@@ -4841,7 +5632,10 @@ class KuroBrowser(Adw.Application):
         if first:
             self.win = BrowserWindow(self)
             self.win.apply_styles()
-            self.win.start(self.restore_session(), create=not text)
+            home = self.conf["startup"] == "home"
+            self.win.start(self.restore_session(), create=not text and not home)
+            if home and not text:
+                self.win.new_tab(self.home_url())
         if text:
             url = text if re.match(r"^(https?|file|kuro):", text) else to_url(text, self.conf["search"])
             self.win.new_tab(url)
@@ -5138,6 +5932,8 @@ class KuroBrowser(Adw.Application):
 
     def restore_session(self):
         """Put the saved tabs back (not loaded until shown); returns the Space to show first."""
+        if self.conf["startup"] != "restore":
+            return self.spaces[0]
         try:
             with open(self.session_path()) as f:
                 data = json.load(f)

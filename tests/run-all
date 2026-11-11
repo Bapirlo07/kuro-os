@@ -11,4 +11,5 @@ t bash tests/lock-test.sh
 t python3 tests/doctor.py
 t python3 tests/preflight-after.py
 t python3 tests/browser-unit.py
+t python3 tests/browser-import-test.py
 exit $fail
