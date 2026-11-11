@@ -10,7 +10,7 @@ import os
 import threading
 import time
 
-from gi.repository import GLib, Gtk
+from gi.repository import Adw, GLib, Gtk
 
 PAGE = """<!doctype html><title>Kuro Test</title><meta name=theme-color content="#2266ff"><h1>Kuro test page</h1>
 <script>window.__tracker='pending';window.__cdn='pending';</script>
@@ -117,6 +117,24 @@ _ld = importlib.machinery.SourceFileLoader("kb_for_tests", os.path.join(os.path.
                                                                           "browser", "kuro-browser"))
 kbmod = importlib.util.module_from_spec(importlib.util.spec_from_loader("kb_for_tests", _ld))
 _ld.exec_module(kbmod)
+
+
+def ki_encrypt(ki, plain):
+    """Chrome v10 encryption (AES-128-CBC, fixed key) for a fake profile."""
+    import ctypes
+    lib = ki._crypto()
+    lib.EVP_EncryptInit_ex.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_char_p] * 2
+    lib.EVP_EncryptUpdate.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int),
+                                      ctypes.c_char_p, ctypes.c_int]
+    lib.EVP_EncryptFinal_ex.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+    ctx = lib.EVP_CIPHER_CTX_new()
+    out, tail = ctypes.create_string_buffer(len(plain) + 32), ctypes.create_string_buffer(32)
+    n1, n2 = ctypes.c_int(0), ctypes.c_int(0)
+    lib.EVP_EncryptInit_ex(ctx, lib.EVP_aes_128_cbc(), None, ki.V10_KEY, b" " * 16)
+    lib.EVP_EncryptUpdate(ctx, out, ctypes.byref(n1), plain, len(plain))
+    lib.EVP_EncryptFinal_ex(ctx, tail, ctypes.byref(n2))
+    lib.EVP_CIPHER_CTX_free(ctx)
+    return out.raw[:n1.value] + tail.raw[:n2.value]
 
 
 def app_cache():
@@ -735,6 +753,83 @@ def run(App, out):
         win.toggle_pin(win.cur)
         yield 300
         check("pin moves the tab to Pinned", win.cur.pinned and win.pinned_label.get_visible())
+        # -- bookmarks, settings, import from Chrome (task 35)
+        bm_url = win.cur.view.get_uri()
+        win.activate_action("win.bookmark", None)
+        yield 600
+        check("Ctrl+D bookmarks the page: star on, bookmarks bar shows it",
+              app.bookmarks.find(bm_url) is not None and win.star_btn.has_css_class("on")
+              and win.bm_bar.get_visible() and win.bm_box.get_first_child() is not None, bm_url)
+        bm_title = app.bookmarks.find(bm_url)["title"] if app.bookmarks.find(bm_url) else "?"
+        check("bookmark found in the palette", any(r[1] == "Bookmark" and r[2] == bm_title
+                                                   for r in win.palette_items(bm_title)), bm_title)
+        shot(win, os.path.join(out, "b1-bookmarked.png"))
+        win.activate_action("win.settings", None)
+        yield 1200
+        dlg = win.get_visible_dialog()
+        check("Settings opens (Ctrl+,)", isinstance(dlg, Adw.PreferencesDialog), dlg)
+        if dlg:
+            for name in ("general", "look", "privacy", "tabs", "import"):
+                dlg.set_visible_page_name(name)
+                yield 400
+                shot(win, os.path.join(out, f"b2-settings-{name}.png"))
+            dlg.force_close()
+        yield 300
+        app.conf["bookmarks_bar"] = False
+        win.fill_bookmarks_bar()
+        check("bookmarks bar switch hides it", not win.bm_bar.get_visible())
+        app.conf["bookmarks_bar"] = True
+        win.fill_bookmarks_bar()
+        win.activate_action("win.bookmarks", None)
+        yield 800
+        dlg = win.get_visible_dialog()
+        check("bookmarks manager opens (Ctrl+Shift+O)", dlg is not None and dlg.get_title() == "Bookmarks")
+        shot(win, os.path.join(out, "b3-bookmarks.png"))
+        if dlg:
+            dlg.force_close()
+        # a fake Chrome in this sealed HOME: one bookmark, one v10 cookie (no keyring key here, like a locked keyring)
+        import hashlib
+        import sqlite3
+        import kuro_import as ki
+        cdir = os.path.join(os.environ["XDG_CONFIG_HOME"], "google-chrome", "Default")
+        os.makedirs(cdir, exist_ok=True)
+        with open(os.path.join(cdir, "Bookmarks"), "w") as f:
+            json.dump({"roots": {"bookmark_bar": {"children": [{"type": "url", "name": "From Chrome",
+                                                                "url": base + "/chrome.html"}]}}}, f)
+        db = sqlite3.connect(os.path.join(cdir, "Cookies"))
+        db.execute("CREATE TABLE meta (key, value)")
+        db.execute("INSERT INTO meta VALUES ('version', '24')")
+        db.execute("CREATE TABLE cookies (host_key, top_frame_site_key, name, value, encrypted_value, path, "
+                   "expires_utc, is_secure, is_httponly, has_expires, is_persistent, samesite)")
+        blob = b"v10" + ki_encrypt(ki, hashlib.sha256(b"127.0.0.1").digest() + b"chrome-session")
+        db.execute("INSERT INTO cookies VALUES ('127.0.0.1', '', 'kuro_sid', '', ?, '/', ?, 0, 0, 1, 1, 1)",
+                   (blob, int((time.time() + 86400 + ki.CHROME_EPOCH) * 1e6)))
+        db.commit()
+        db.close()
+        profs = ki.profiles()
+        check("import finds the Chrome profile", len(profs) == 1, profs)
+        said = []
+        personal = app.spaces[0]
+        win.run_import(profs[0], personal, {"bookmarks": True, "cookies": True, "passwords": True,
+                                            "history": True, "settings": True}, lambda t, busy=False: said.append(t))
+        yield 4000
+        check("import brings the bookmark onto the bar", app.bookmarks.find(base + "/chrome.html") is not None,
+              said[-1:] if said else None)
+        check("import reports what it did", said and said[-1].startswith("✓") and "sign-in cookie into" in said[-1]
+              and "history" not in said[-1],
+              said[-1:] if said else None)
+        got = []
+        personal.session.get_cookie_manager().get_cookies(
+            base + "/", None, lambda m, r: got.extend(c.get_name() for c in m.get_cookies_finish(r)))
+        yield 800
+        check("imported sign-in cookie is in the Space", "kuro_sid" in got, got)
+        check("signed-in cookies are written to disk", os.path.isfile(personal.cookie_path()))
+        win.cur.load(base + "/page.html")
+        yield 2000
+        box = []
+        js(win.cur.view, "document.cookie", box)
+        yield 500
+        check("the page sees the imported cookie", box and "kuro_sid=chrome-session" in box[0], box)
         shot(win, os.path.join(out, "6-final.png"))
         app.save_session(now=True)
         with open(app.session_path()) as f:
@@ -764,6 +859,6 @@ def run(App, out):
         gen = steps()
         GLib.timeout_add(500, tick)
     app.connect("startup", started)
-    GLib.timeout_add_seconds(210, lambda: (check("selftest finished in time", False), app.quit()))
+    GLib.timeout_add_seconds(280, lambda: (check("selftest finished in time", False), app.quit()))
     app.run(["kuro-browser"])
     return 0 if res and all(v["ok"] for v in res.values() if isinstance(v, dict)) else 1
