@@ -111,6 +111,44 @@ def git(*a, check=True, cwd=REPO):
     return sh("git", *a, check=check, cwd=cwd)
 
 
+# Snapshots this script makes pile up: one per apply, and nothing deleted them (16 GB+ by 13 Nov).
+# After each new one, the older apply snapshots go, keeping the newest APPLY_SNAP_KEEP (so the one
+# before this apply is still there to roll back to). Only ours: the comment starts "bapirlo-apply "
+# and the tags are on-demand only, so a snapshot Timeshift also counts as daily/weekly/monthly/boot,
+# the "Before update" ones and anything you made by hand are never touched.
+APPLY_SNAP_KEEP = 2
+APPLY_SNAP_PREFIX = "bapirlo-apply "
+
+
+def parse_timeshift_list(text):
+    """`timeshift --list --scripted` → [{name, tags, comment}], oldest first."""
+    out = []
+    for line in text.splitlines():
+        m = re.match(r"^\s*\d+\s+>\s+(\S+)\s+(\S*)\s*(.*)$", line)
+        if m and re.match(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$", m.group(1)):
+            out.append({"name": m.group(1), "tags": m.group(2), "comment": m.group(3).strip()})
+    return sorted(out, key=lambda x: x["name"])
+
+
+def prunable_apply_snapshots(snaps, keep=APPLY_SNAP_KEEP):
+    """The apply snapshots to delete: ours, on-demand only, all but the newest `keep`."""
+    ours = [s for s in snaps if s["comment"].startswith(APPLY_SNAP_PREFIX) and set(s["tags"]) <= {"O"}]
+    return [s["name"] for s in ours[: max(0, len(ours) - keep)]]
+
+
+def prune_apply_snapshots():
+    """Never fatal: a snapshot that can't be listed or deleted is only logged."""
+    try:
+        listed = subprocess.run(["sudo", "timeshift", "--list", "--scripted"], capture_output=True, text=True, timeout=120)
+        for name in prunable_apply_snapshots(parse_timeshift_list(listed.stdout)):
+            rc = subprocess.run(["sudo", "timeshift", "--delete", "--snapshot", name, "--scripted"], capture_output=True, timeout=600).returncode
+            log(f"old apply snapshot {name}: {'deleted' if rc == 0 else f'not deleted (exit {rc})'}")
+            if rc == 0:
+                note(f"removed old apply snapshot {name}")
+    except Exception as e:  # noqa: BLE001 — tidying must never stop an apply
+        log(f"snapshot tidy skipped: {e}")
+
+
 def package_manager_busy():
     found = [f for f in LOCK_FILES if os.path.exists(f)]
     for name in BUSY:
@@ -369,6 +407,7 @@ def apply(branch, dry):
             if rc:
                 die(f"no snapshot (sudo timeshift exit {rc}), so no change: nothing was changed")
             log(f"snapshot made: {comment}")
+            prune_apply_snapshots()
 
             backup = BACKUPS / f"{stamp}-apply"
             backup.mkdir(parents=True)
